@@ -29,6 +29,7 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 #include "util/io.h"
 #include "util/name_map.h"
 #include "library/module.h"
+#include "library/ir_interpreter.h"
 #include "library/constants.h"
 #include "library/time_task.h"
 #include "library/util.h"
@@ -451,6 +452,7 @@ static void release_region_buffer(char * buffer, size_t size, bool is_mmap) {
 // root to be interpreted as — the C side does no type checking and the caller is responsible for
 // using a type compatible with what was saved (see `CompactedRegion.read`).
 extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions) {
+    ir::invalidate_ir_caches();
     std::string olean_fn(lean_string_cstr(ofname));
     try {
         std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
@@ -650,6 +652,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 }
 
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region) {
+    ir::invalidate_ir_caches();
     char * buffer = region_buffer(region);
     size_t full_sz = region_size(region);
     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
