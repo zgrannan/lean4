@@ -196,7 +196,20 @@ inline bool is_mdata(expr const & e)       { return e.kind() == expr_kind::MData
 inline bool is_proj(expr const & e)        { return e.kind() == expr_kind::Proj; }
 inline bool is_binding(expr const & e)     { return is_lambda(e) || is_pi(e); }
 
-bool is_atomic(expr const & e);
+inline bool is_atomic(expr const & e) {
+    switch (e.kind()) {
+    case expr_kind::Const: case expr_kind::Sort:
+    case expr_kind::BVar:  case expr_kind::Lit:
+    case expr_kind::MVar:  case expr_kind::FVar:
+        return true;
+    case expr_kind::App:
+    case expr_kind::Lambda:
+    case expr_kind::Pi:    case expr_kind::Let:
+    case expr_kind::MData: case expr_kind::Proj:
+        return false;
+    }
+    lean_unreachable();
+}
 bool is_arrow(expr const & t);
 // =======================================
 
@@ -353,6 +366,28 @@ std::ostream & operator<<(std::ostream & out, expr const & e);
 
 void initialize_expr();
 void finalize_expr();
+
+struct kernel_arena_stats {
+    size_t m_peak_bytes;
+    size_t m_total_alloc_bytes;
+    size_t m_total_scopes;
+};
+
+struct kernel_arena_scope {
+    bool m_outermost;
+    kernel_arena_scope();
+    ~kernel_arena_scope();
+};
+
+struct kernel_arena_pause_scope {
+    bool m_prev_active;
+    kernel_arena_pause_scope();
+    ~kernel_arena_pause_scope();
+};
+
+expr kernel_arena_promote(expr const & e);
+void kernel_arena_retain_on_exception();
+kernel_arena_stats get_kernel_arena_stats();
 
 /* ================= LEGACY ============== */
 inline bool has_expr_metavar(expr const & e) { return has_expr_mvar(e); }
