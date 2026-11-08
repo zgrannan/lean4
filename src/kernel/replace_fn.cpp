@@ -13,25 +13,42 @@ Author: Leonardo de Moura
 
 namespace lean {
 
+static thread_local replace_cache g_replace_cache;
+
+replace_cache & get_thread_replace_cache() {
+    return g_replace_cache;
+}
+
+struct generic_replace_policy {
+    static constexpr bool only_atomic = false;
+    std::function<optional<expr>(expr const &, unsigned)> const & m_f;
+    bool should_return_self(expr const &, unsigned) const { return false; }
+    expr visit_atomic(expr const & e, unsigned) const { return e; }
+    optional<expr> visit(expr const & e, unsigned offset) const {
+        return m_f(e, offset);
+    }
+};
+
 expr replace(expr const & e, std::function<optional<expr>(expr const &, unsigned)> const & f, bool use_cache) {
-    return replace_tpl(e, f, use_cache);
+    return replace_custom(e, generic_replace_policy{f}, use_cache);
 }
 
 class replace_fn {
-    replace_cache m_cache;
-    lean_object * m_f;
+    replace_cache & m_cache;
+    uint32_t        m_epoch;
+    lean_object *   m_f;
 
     expr save_result(expr const & e, expr const & r, bool shared) {
         if (shared)
-            m_cache.insert(e.raw(), 0, r);
+            m_cache.insert(e.raw(), 0, m_epoch, r.raw());
         return r;
     }
 
     expr apply(expr const & e) {
         bool shared = false;
         if (is_shared(e)) {
-            if (lean_object * r = m_cache.find(e.raw()))
-                return expr(r, true);
+            if (lean_object * cached = m_cache.find(e.raw(), 0, m_epoch))
+                return expr(cached, true);
             shared = true;
         }
 
@@ -76,7 +93,13 @@ class replace_fn {
         lean_unreachable();
     }
 public:
-    replace_fn(lean_object * f):m_f(f) {}
+    replace_fn(lean_object * f):
+        m_cache(get_thread_replace_cache()),
+        m_epoch(m_cache.enter()),
+        m_f(f) {}
+    ~replace_fn() {
+        m_cache.leave();
+    }
     expr operator()(expr const & e) { return apply(e); }
 };
 
@@ -91,13 +114,14 @@ extern "C" object * lean_level_instantiate_params(obj_arg u, obj_arg ps, obj_arg
    inlined, so that the traversal and the result are the same as with `Expr.replace`. Levels are
    instantiated by `Level.instantiateParams`. */
 class instantiate_level_params_fn {
-    replace_cache m_cache;
+    replace_cache & m_cache;
+    uint32_t m_epoch;
     b_obj_arg m_ps;
     b_obj_arg m_us;
 
     expr save_result(expr const & e, expr const & r, bool shared) {
         if (shared)
-            m_cache.insert(e.raw(), 0, r);
+            m_cache.insert(e.raw(), 0, m_epoch, r.raw());
         return r;
     }
 
@@ -142,7 +166,7 @@ class instantiate_level_params_fn {
 
         bool shared = false;
         if (is_shared(e)) {
-            if (lean_object * r = m_cache.find(e.raw()))
+            if (lean_object * r = m_cache.find(e.raw(), 0, m_epoch))
                 return expr(r, true);
             shared = true;
         }
@@ -184,7 +208,9 @@ class instantiate_level_params_fn {
         lean_unreachable();
     }
 public:
-    instantiate_level_params_fn(b_obj_arg ps, b_obj_arg us):m_ps(ps), m_us(us) {}
+    instantiate_level_params_fn(b_obj_arg ps, b_obj_arg us):
+        m_cache(get_thread_replace_cache()), m_epoch(m_cache.enter()), m_ps(ps), m_us(us) {}
+    ~instantiate_level_params_fn() { m_cache.leave(); }
     expr operator()(expr const & e) { return apply(e); }
 };
 
