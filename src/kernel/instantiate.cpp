@@ -33,7 +33,7 @@ struct instantiate_policy {
                     if (h < s1 || idx < h) {
                         return lift_loose_bvars(m_subst[idx - s1], offset);
                     } else {
-                        return mk_bvar(nat::of_size_t(idx - m_n));
+                        return mk_bvar(nat(idx - m_n));
                     }
                 }
             } else if (vidx >= s1) {
@@ -89,7 +89,7 @@ struct instantiate_raw_policy {
                         object * v = m_subst[idx - offset];
                         return lift_loose_bvars(TO_REF(expr, v), offset);
                     } else {
-                        return mk_bvar(nat::of_size_t(idx - m_n));
+                        return mk_bvar(nat(idx - m_n));
                     }
                 }
             } else if (vidx >= offset) {
@@ -98,7 +98,7 @@ struct instantiate_raw_policy {
                     object * v = m_subst[vidx.get_small_value() - offset];
                     return lift_loose_bvars(TO_REF(expr, v), offset);
                 } else {
-                    return mk_bvar(vidx - nat::of_size_t(m_n));
+                    return mk_bvar(vidx - nat(m_n));
                 }
             }
         }
@@ -152,7 +152,7 @@ struct instantiate_rev_policy {
                     if (h < offset || idx < h) {
                         return lift_loose_bvars(m_subst[m_n - (idx - offset) - 1], offset);
                     } else {
-                        return mk_bvar(nat::of_size_t(idx - m_n));
+                        return mk_bvar(nat(idx - m_n));
                     }
                 }
             } else if (vidx >= offset) {
@@ -193,7 +193,7 @@ struct instantiate_rev_raw_policy {
                         object * v = m_subst[m_n - (idx - offset) - 1];
                         return lift_loose_bvars(TO_REF(expr, v), offset);
                     } else {
-                        return mk_bvar(nat::of_size_t(idx - m_n));
+                        return mk_bvar(nat(idx - m_n));
                     }
                 }
             } else if (vidx >= offset) {
@@ -202,7 +202,7 @@ struct instantiate_rev_raw_policy {
                     object * v = m_subst[m_n - (vidx.get_small_value() - offset) - 1];
                     return lift_loose_bvars(TO_REF(expr, v), offset);
                 } else {
-                    return mk_bvar(vidx - nat::of_size_t(m_n));
+                    return mk_bvar(vidx - nat(m_n));
                 }
             }
         }
@@ -294,7 +294,7 @@ class instantiate_beta_rev_fn {
                     object * v = m_subst[m_n - (idx - offset) - 1];
                     return lift_loose_bvars(TO_REF(expr, v), offset);
                 } else {
-                    return mk_bvar(nat::of_size_t(idx - m_n));
+                    return mk_bvar(nat(idx - m_n));
                 }
             }
         } else if (vidx >= offset) {
@@ -303,7 +303,7 @@ class instantiate_beta_rev_fn {
                 object * v = m_subst[m_n - (vidx.get_small_value() - offset) - 1];
                 return lift_loose_bvars(TO_REF(expr, v), offset);
             } else {
-                return mk_bvar(vidx - nat::of_size_t(m_n));
+                return mk_bvar(vidx - nat(m_n));
             }
         }
         return m;
