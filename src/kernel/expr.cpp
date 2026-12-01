@@ -100,21 +100,29 @@ extern "C" LEAN_EXPORT uint64_t lean_expr_mk_app_data(uint64_t fData, uint64_t a
   return ((fData | aData) & (((uint64_t) 15) << 40)) | ((uint64_t) h) | (((uint64_t) depth) << 32) | (((uint64_t) range) << 44);
 }
 
-static inline uint64_t mk_binding_data(uint64_t tData, uint64_t eData) {
+enum class binder_hash_seed : uint32_t { lambda = 29, forall = 31 };
+
+static inline uint64_t mk_binding_data(binder_hash_seed seed, uint64_t tData, uint64_t eData) {
     uint32_t d_raw = std::max<uint32_t>(get_approx_depth(tData), get_approx_depth(eData)) + 1;
     uint32_t d = d_raw > 255 ? 255 : d_raw;
     uint32_t b_r = get_bvar_range(eData);
     uint32_t r = std::max<uint32_t>(get_bvar_range(tData), b_r > 0 ? b_r - 1 : 0u);
-    uint32_t h = static_cast<uint32_t>(lean_uint64_mix_hash(d_raw, lean_uint64_mix_hash(static_cast<uint32_t>(tData), static_cast<uint32_t>(eData))));
+    uint32_t h = lean_uint32_mix_hash(static_cast<uint32_t>(seed), static_cast<uint32_t>(tData));
+    h = lean_uint32_mix_hash(h, static_cast<uint32_t>(eData));
     return ((tData | eData) & (15ULL << 40)) | static_cast<uint64_t>(h) | (static_cast<uint64_t>(d) << 32) | (static_cast<uint64_t>(r) << 44);
 }
 
-static inline uint64_t mk_let_data(uint64_t tData, uint64_t vData, uint64_t bData) {
+static inline uint64_t mk_let_data(uint64_t tData, uint64_t vData, uint64_t bData, bool nondep) {
     uint32_t d_raw = std::max<uint32_t>({get_approx_depth(tData), get_approx_depth(vData), get_approx_depth(bData)}) + 1;
     uint32_t d = d_raw > 255 ? 255 : d_raw;
     uint32_t b_r = get_bvar_range(bData);
     uint32_t r = std::max<uint32_t>({get_bvar_range(tData), get_bvar_range(vData), b_r > 0 ? b_r - 1 : 0u});
-    uint32_t h = static_cast<uint32_t>(lean_uint64_mix_hash(d_raw, lean_uint64_mix_hash(static_cast<uint32_t>(tData), lean_uint64_mix_hash(static_cast<uint32_t>(vData), static_cast<uint32_t>(bData)))));
+    constexpr uint32_t dependent_seed = 37;
+    constexpr uint32_t nondependent_seed = 41;
+    uint32_t h = lean_uint32_mix_hash(nondep ? nondependent_seed : dependent_seed,
+                                    static_cast<uint32_t>(tData));
+    h = lean_uint32_mix_hash(h, static_cast<uint32_t>(vData));
+    h = lean_uint32_mix_hash(h, static_cast<uint32_t>(bData));
     return ((tData | vData | bData) & (15ULL << 40)) | static_cast<uint64_t>(h) | (static_cast<uint64_t>(d) << 32) | (static_cast<uint64_t>(r) << 44);
 }
 
@@ -148,7 +156,8 @@ static inline uint64_t mk_mdata_data(uint64_t eData) {
     uint32_t d_raw = static_cast<uint32_t>(get_approx_depth(eData)) + 1;
     uint32_t d = d_raw > 255 ? 255 : d_raw;
     uint32_t r = get_bvar_range(eData);
-    uint32_t h = static_cast<uint32_t>(lean_uint64_mix_hash(d_raw, static_cast<uint32_t>(eData)));
+    constexpr uint32_t metadata_seed = 19;
+    uint32_t h = lean_uint32_mix_hash(metadata_seed, static_cast<uint32_t>(eData));
     return (eData & (15ULL << 40)) | static_cast<uint64_t>(h) | (static_cast<uint64_t>(d) << 32) | (static_cast<uint64_t>(r) << 44);
 }
 
@@ -157,7 +166,9 @@ static inline uint64_t mk_proj_data(name const & s, nat const & idx, uint64_t eD
     uint32_t d = d_raw > 255 ? 255 : d_raw;
     uint32_t r = get_bvar_range(eData);
     uint64_t idx_u64 = idx.is_small() ? static_cast<uint64_t>(idx.get_small_value()) : lean_uint64_of_nat(idx.raw());
-    uint32_t h = static_cast<uint32_t>(lean_uint64_mix_hash(d_raw, lean_uint64_mix_hash(s.hash(), lean_uint64_mix_hash(idx_u64, static_cast<uint32_t>(eData)))));
+    constexpr uint64_t projection_seed = 23;
+    uint64_t field_hash = lean_uint64_mix_hash(projection_seed, lean_uint64_mix_hash(s.hash(), idx_u64));
+    uint32_t h = lean_uint32_mix_hash(static_cast<uint32_t>(field_hash), static_cast<uint32_t>(eData));
     return (eData & (15ULL << 40)) | static_cast<uint64_t>(h) | (static_cast<uint64_t>(d) << 32) | (static_cast<uint64_t>(r) << 44);
 }
 
@@ -506,7 +517,7 @@ expr mk_sort(level const & l) {
 
 extern "C" object * lean_expr_mk_lambda(obj_arg n, obj_arg t, obj_arg e, uint8 bi);
 expr mk_lambda(name const & n, expr const & t, expr const & e, binder_info bi) {
-    uint64_t data = mk_binding_data(get_data(t), get_data(e));
+    uint64_t data = mk_binding_data(binder_hash_seed::lambda, get_data(t), get_data(e));
     if (g_kernel_arena.m_active) {
         if (object * o = g_kernel_arena.alloc_ctor(6, 3, 48)) {
             g_kernel_arena.track_child(n.raw());
@@ -531,7 +542,7 @@ expr mk_lambda(name const & n, expr const & t, expr const & e, binder_info bi) {
 
 extern "C" object * lean_expr_mk_forall(obj_arg n, obj_arg t, obj_arg e, uint8 bi);
 expr mk_pi(name const & n, expr const & t, expr const & e, binder_info bi) {
-    uint64_t data = mk_binding_data(get_data(t), get_data(e));
+    uint64_t data = mk_binding_data(binder_hash_seed::forall, get_data(t), get_data(e));
     if (g_kernel_arena.m_active) {
         if (object * o = g_kernel_arena.alloc_ctor(7, 3, 48)) {
             g_kernel_arena.track_child(n.raw());
@@ -561,7 +572,7 @@ expr mk_arrow(expr const & t, expr const & e) {
 
 extern "C" object * lean_expr_mk_let(object * n, object * t, object * v, object * b, uint8 nondep);
 expr mk_let(name const & n, expr const & t, expr const & v, expr const & b, bool nondep) {
-    uint64_t data = mk_let_data(get_data(t), get_data(v), get_data(b));
+    uint64_t data = mk_let_data(get_data(t), get_data(v), get_data(b), nondep);
     if (g_kernel_arena.m_active) {
         if (object * o = g_kernel_arena.alloc_ctor(8, 4, 56)) {
             g_kernel_arena.track_child(n.raw());
