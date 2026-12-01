@@ -1434,9 +1434,6 @@ private:
             e_new.m_native = ne->second;
             return insert_entry(st, fn, e_new);
         }
-        symbol_cache_entry e_new { get_decl(fn), ne->second };
-            return m_symbol_cache.emplace(fn, std::move(e_new)).first->second;
-        }
         e_new.m_native = {nullptr, false};
         if (decl_tag(e_new.m_decl) == decl_kind::Extern)
             e_new.m_native.m_prim = find_prim(fn);

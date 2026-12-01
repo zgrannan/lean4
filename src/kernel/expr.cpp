@@ -800,7 +800,7 @@ struct lower_loose_bvars_policy {
                 size_t idx = vidx.get_small_value();
                 if (idx >= s1) {
                     lean_assert(idx >= offset + m_d);
-                    return mk_bvar(nat::of_size_t(idx - m_d));
+                    return mk_bvar(nat(idx - m_d));
                 }
             } else if (vidx >= s1) {
                 return mk_bvar(vidx - nat(m_d));
@@ -845,7 +845,7 @@ struct lift_loose_bvars_policy {
             if (vidx.is_small()) {
                 size_t idx = vidx.get_small_value();
                 if (idx >= s1) {
-                    return mk_bvar(nat::of_size_t(idx + m_d));
+                    return mk_bvar(vidx + nat(m_d));
                 }
             } else if (vidx >= s1) {
                 return mk_bvar(vidx + nat(m_d));
