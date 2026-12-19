@@ -76,7 +76,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ccache libgmp-dev libuv1-dev libssl-dev pkgconf bolt-19 libbolt-19-dev
+          sudo apt-get install -y cmake ccache libuv1-dev libssl-dev pkgconf bolt-19 libbolt-19-dev
 
       - name: Cache ccache
         uses: actions/cache@v4
@@ -112,7 +112,7 @@ jobs:
       - name: Configure
         run: |
           source script/pcg_pgo_flags.sh
-          ldflags="-Wl,--emit-relocs -Wl,--as-needed -lgmp -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed"
+          ldflags="-Wl,--emit-relocs -Wl,--as-needed -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed"
           case "$PGO_MODE" in
             instrument) flags=$(pgo_flags generate "$GCDA" "${{ matrix.march }}")
                         ldflags="$ldflags -fprofile-generate" ;;
@@ -140,12 +140,12 @@ jobs:
       - name: Install
         run: |
           cmake --install build/stage1 --prefix "$PWD/dist/$TOOLCHAIN"
-          # `leanc` links executables with `-lgmp -lssl -lcrypto -luv` (see `--print-ldflags`) and
+          # `leanc` links executables with `-lssl -lcrypto -luv` (see `--print-ldflags`) and
           # looks in the toolchain first, so the machines that use it need no development packages;
           # `libleanshared.so` needs libuv at run time
           libdir=/usr/lib/${{ matrix.arch }}-linux-gnu
           cp -L "$libdir/libuv.so.1" "dist/$TOOLCHAIN/lib/lean/"
-          cp "$libdir"/{libuv,libgmp,libssl,libcrypto}.a "dist/$TOOLCHAIN/lib/lean/"
+          cp "$libdir"/{libuv,libssl,libcrypto}.a "dist/$TOOLCHAIN/lib/lean/"
 
       - name: Apply LLVM BOLT to libleanshared.so
         run: |
