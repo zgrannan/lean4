@@ -17,55 +17,121 @@ Author: Leonardo de Moura
 
 namespace lean {
 
-struct expr_eq_cache {
+struct expr_eq_slot {
+    lean_object * a;
+    lean_object * b;
+    uint32_t      epoch;
+};
+
+static inline size_t expr_eq_hash(lean_object * a, lean_object * b) {
+    uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a)) >> 3)
+               ^ ((static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b)) >> 3) * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h);
+}
+
+struct expr_eq_tls_cache {
     static constexpr size_t CAPACITY = 16384;
     static constexpr size_t MASK = CAPACITY - 1;
-    struct slot {
-        lean_object * a;
-        lean_object * b;
-        uint32_t      epoch;
-    };
-    slot     m_slots[CAPACITY];
-    uint32_t m_epoch = 0;
-    uint32_t m_depth = 0;
+    static constexpr size_t MAX_LOAD = CAPACITY / 2;
 
-    uint32_t enter() {
-        if (LEAN_UNLIKELY(m_depth == 0 && m_epoch > 0xFFFF0000u)) {
+    expr_eq_slot m_slots[CAPACITY];
+    uint32_t     m_epoch = 0;
+    bool         m_in_use = false;
+
+    uint32_t acquire() {
+        if (LEAN_UNLIKELY(m_epoch > 0xFFFF0000u)) {
             std::memset(m_slots, 0, sizeof(m_slots));
             m_epoch = 0;
         }
-        ++m_depth;
+        m_in_use = true;
         return ++m_epoch;
     }
 
-    void leave() {
-        --m_depth;
-    }
-
-    bool check_and_insert(lean_object * a, lean_object * b, uint32_t my_epoch) {
-        size_t idx = static_cast<size_t>(hash(static_cast<unsigned>((uintptr_t)a >> 3), static_cast<unsigned>((uintptr_t)b >> 3))) & MASK;
-        unsigned insert_pos = 3;
-        for (unsigned i = 0; i < 4; ++i) {
-            slot const & s = m_slots[(idx + i) & MASK];
-            if (s.epoch == my_epoch) {
-                if (s.a == a && s.b == b)
-                    return true;
-            } else {
-                if (insert_pos == 3)
-                    insert_pos = i;
-                if (s.epoch < my_epoch)
-                    break;
-            }
-        }
-        slot & dst = m_slots[(idx + insert_pos) & MASK];
-        dst.a     = a;
-        dst.b     = b;
-        dst.epoch = my_epoch;
-        return false;
+    void release() {
+        m_in_use = false;
     }
 };
 
-static thread_local expr_eq_cache g_expr_eq_cache;
+static thread_local expr_eq_tls_cache g_expr_eq_cache;
+
+class expr_eq_visited {
+    expr_eq_slot *            m_slots = nullptr;
+    size_t                    m_mask = 0;
+    size_t                    m_count = 0;
+    size_t                    m_max_load = 0;
+    uint32_t                  m_epoch = 0;
+    bool                      m_owns_tls = false;
+    std::vector<expr_eq_slot> m_dyn;
+
+    void grow(size_t new_cap) {
+        std::vector<expr_eq_slot> next(new_cap, expr_eq_slot{nullptr, nullptr, 0});
+        size_t new_mask = new_cap - 1;
+        if (m_slots) {
+            size_t old_cap = m_mask + 1;
+            uint32_t ep = m_epoch;
+            for (size_t i = 0; i < old_cap; ++i) {
+                expr_eq_slot const & s = m_slots[i];
+                if (s.epoch == ep) {
+                    size_t idx = expr_eq_hash(s.a, s.b) & new_mask;
+                    while (next[idx].epoch != 0) idx = (idx + 1) & new_mask;
+                    next[idx] = {s.a, s.b, 1};
+                }
+            }
+            if (m_owns_tls) {
+                g_expr_eq_cache.release();
+                m_owns_tls = false;
+            }
+        }
+        m_dyn = std::move(next);
+        m_slots = m_dyn.data();
+        m_mask = new_mask;
+        m_max_load = new_cap / 2;
+        m_epoch = 1;
+    }
+
+    void init() {
+        if (LEAN_LIKELY(!g_expr_eq_cache.m_in_use)) {
+            m_epoch = g_expr_eq_cache.acquire();
+            m_slots = g_expr_eq_cache.m_slots;
+            m_mask = expr_eq_tls_cache::MASK;
+            m_max_load = expr_eq_tls_cache::MAX_LOAD;
+            m_owns_tls = true;
+        } else {
+            grow(256);
+        }
+    }
+
+public:
+    ~expr_eq_visited() {
+        if (m_owns_tls) g_expr_eq_cache.release();
+    }
+
+    bool check_and_insert(lean_object * a, lean_object * b) {
+        if (LEAN_UNLIKELY(!m_slots)) init();
+        size_t idx = expr_eq_hash(a, b) & m_mask;
+        uint32_t ep = m_epoch;
+        while (true) {
+            expr_eq_slot & s = m_slots[idx];
+            if (s.epoch != ep) {
+                if (LEAN_UNLIKELY(m_count >= m_max_load)) {
+                    grow((m_mask + 1) * 2);
+                    return check_and_insert(a, b);
+                }
+                s.a = a;
+                s.b = b;
+                s.epoch = ep;
+                ++m_count;
+                return false;
+            }
+            if (s.a == a && s.b == b)
+                return true;
+            idx = (idx + 1) & m_mask;
+        }
+    }
+};
 
 /**
 \brief Functional object for comparing expressions.
@@ -75,14 +141,12 @@ binder information attached to lambda and Pi expressions
 */
 template<bool CompareBinderInfo>
 class expr_eq_fn {
-    uint32_t m_epoch = 0;
+    expr_eq_visited m_visited;
     size_t m_counter = 0;
     bool check_cache(expr const & a, expr const & b) {
         if (!is_shared(a) || !is_shared(b))
             return false;
-        if (m_epoch == 0)
-            m_epoch = g_expr_eq_cache.enter();
-        return g_expr_eq_cache.check_and_insert(a.raw(), b.raw(), m_epoch);
+        return m_visited.check_and_insert(a.raw(), b.raw());
     }
     bool apply(expr const & a, expr const & b, bool root = false) {
         if (is_eqp(a, b))          return true;
@@ -157,7 +221,6 @@ class expr_eq_fn {
 public:
     expr_eq_fn() {}
     ~expr_eq_fn() {
-        if (m_epoch != 0) g_expr_eq_cache.leave();
         if (m_counter > 0) add_heartbeats(m_counter);
     }
     bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }
