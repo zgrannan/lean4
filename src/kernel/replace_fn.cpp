@@ -34,20 +34,19 @@ expr replace(expr const & e, std::function<optional<expr>(expr const &, unsigned
 }
 
 class replace_fn {
-    replace_cache & m_cache;
-    uint32_t        m_epoch;
-    lean_object *   m_f;
+    replace_cache_scope m_cache;
+    lean_object *       m_f;
 
     expr save_result(expr const & e, expr const & r, bool shared) {
         if (shared)
-            m_cache.insert(e.raw(), 0, m_epoch, r.raw());
+            m_cache.insert(e.raw(), 0, r.raw());
         return r;
     }
 
     expr apply(expr const & e) {
         bool shared = false;
         if (is_shared(e)) {
-            if (lean_object * cached = m_cache.find(e.raw(), 0, m_epoch))
+            if (lean_object * cached = m_cache.find(e.raw(), 0))
                 return expr(cached, true);
             shared = true;
         }
@@ -93,13 +92,7 @@ class replace_fn {
         lean_unreachable();
     }
 public:
-    replace_fn(lean_object * f):
-        m_cache(get_thread_replace_cache()),
-        m_epoch(m_cache.enter()),
-        m_f(f) {}
-    ~replace_fn() {
-        m_cache.leave();
-    }
+    replace_fn(lean_object * f): m_f(f) {}
     expr operator()(expr const & e) { return apply(e); }
 };
 
@@ -114,14 +107,13 @@ extern "C" object * lean_level_instantiate_params(obj_arg u, b_obj_arg ps, b_obj
    inlined, so that the traversal and the result are the same as with `Expr.replace`. Levels are
    instantiated by `Level.instantiateParams`. */
 class instantiate_level_params_fn {
-    replace_cache & m_cache;
-    uint32_t m_epoch;
+    replace_cache_scope m_cache;
     b_obj_arg m_ps;
     b_obj_arg m_us;
 
     expr save_result(expr const & e, expr const & r, bool shared) {
         if (shared)
-            m_cache.insert(e.raw(), 0, m_epoch, r.raw());
+            m_cache.insert(e.raw(), 0, r.raw());
         return r;
     }
 
@@ -164,7 +156,7 @@ class instantiate_level_params_fn {
 
         bool shared = false;
         if (is_shared(e)) {
-            if (lean_object * r = m_cache.find(e.raw(), 0, m_epoch))
+            if (lean_object * r = m_cache.find(e.raw(), 0))
                 return expr(r, true);
             shared = true;
         }
@@ -206,9 +198,7 @@ class instantiate_level_params_fn {
         lean_unreachable();
     }
 public:
-    instantiate_level_params_fn(b_obj_arg ps, b_obj_arg us):
-        m_cache(get_thread_replace_cache()), m_epoch(m_cache.enter()), m_ps(ps), m_us(us) {}
-    ~instantiate_level_params_fn() { m_cache.leave(); }
+    instantiate_level_params_fn(b_obj_arg ps, b_obj_arg us): m_ps(ps), m_us(us) {}
     expr operator()(expr const & e) { return apply(e); }
 };
 

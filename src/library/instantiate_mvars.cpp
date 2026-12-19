@@ -116,6 +116,14 @@ static name delayed_assignment_mvar_id_pending(delayed_assignment const & d) {
 }
 
 /* Thread-local epoch-tagged flat caches for Pass 1 (level and direct expr mvars). */
+static inline size_t mvars_ptr_hash(lean_object * k) {
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k)) >> 3;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h);
+}
+
 struct direct_mvars_tls {
     static constexpr size_t LEVEL_CAP  = 4096;
     static constexpr size_t LEVEL_MASK = LEVEL_CAP - 1;
@@ -138,7 +146,7 @@ struct direct_mvars_tls {
     kv_slot  m_exprs[EXPR_CAP];
     key_slot m_names[NAME_CAP];
     uint32_t m_epoch = 0;
-    unsigned m_depth = 0;
+    bool     m_in_use = false;
     std::vector<lean_object *> m_to_dec;
 
     ~direct_mvars_tls() {
@@ -147,8 +155,7 @@ struct direct_mvars_tls {
         }
     }
 
-    direct_mvars_tls * enter(uint32_t & out_ep) {
-        ++m_depth;
+    uint32_t acquire() {
         ++m_epoch;
         if (LEAN_UNLIKELY(m_epoch == 0)) {
             for (size_t i = 0; i < LEVEL_CAP; ++i) m_levels[i].epoch = 0;
@@ -156,129 +163,245 @@ struct direct_mvars_tls {
             for (size_t i = 0; i < NAME_CAP; ++i)  m_names[i].epoch  = 0;
             m_epoch = 1;
         }
-        out_ep = m_epoch;
-        return this;
+        m_in_use = true;
+        return m_epoch;
     }
 
-    void leave() {
-        --m_depth;
-        if (m_depth == 0) {
-            for (lean_object * o : m_to_dec) {
-                lean_dec(o);
-            }
-            m_to_dec.clear();
+    void release() {
+        for (lean_object * o : m_to_dec) {
+            lean_dec(o);
         }
-    }
-
-    inline void save_obj(lean_object * o) {
-        lean_inc(o);
-        m_to_dec.push_back(o);
-    }
-
-    inline lean_object * find_level(lean_object * k, uint32_t ep) const {
-        size_t idx = ((uintptr_t)k >> 3) & LEVEL_MASK;
-        for (size_t i = 0; i < 16; ++i) {
-            kv_slot const & s = m_levels[(idx + i) & LEVEL_MASK];
-            if (s.epoch < ep) return nullptr;
-            if (s.epoch == ep && s.key == k) return s.val;
-        }
-        return nullptr;
-    }
-
-    inline void insert_level(lean_object * k, lean_object * v, uint32_t ep) {
-        size_t idx = ((uintptr_t)k >> 3) & LEVEL_MASK;
-        size_t target = (idx + 15) & LEVEL_MASK;
-        for (size_t i = 0; i < 16; ++i) {
-            size_t cur = (idx + i) & LEVEL_MASK;
-            if (m_levels[cur].epoch < ep || m_levels[cur].key == k) {
-                target = cur;
-                break;
-            }
-        }
-        m_levels[target].key   = k;
-        m_levels[target].val   = v;
-        m_levels[target].epoch = ep;
-        if (v != k) save_obj(v);
-    }
-
-    inline lean_object * find_expr(lean_object * k, uint32_t ep) const {
-        size_t idx = (((uintptr_t)k >> 3) * 11400714819323198485ULL >> 32) & EXPR_MASK;
-        for (size_t i = 0; i < 32; ++i) {
-            kv_slot const & s = m_exprs[(idx + i) & EXPR_MASK];
-            if (s.epoch < ep) return nullptr;
-            if (s.epoch == ep && s.key == k) return s.val;
-        }
-        return nullptr;
-    }
-
-    inline void insert_expr(lean_object * k, lean_object * v, uint32_t ep) {
-        size_t idx = (((uintptr_t)k >> 3) * 11400714819323198485ULL >> 32) & EXPR_MASK;
-        size_t target = (idx + 31) & EXPR_MASK;
-        for (size_t i = 0; i < 32; ++i) {
-            size_t cur = (idx + i) & EXPR_MASK;
-            if (m_exprs[cur].epoch < ep || m_exprs[cur].key == k) {
-                target = cur;
-                break;
-            }
-        }
-        m_exprs[target].key   = k;
-        m_exprs[target].val   = v;
-        m_exprs[target].epoch = ep;
-        if (v != k) save_obj(v);
-    }
-
-    inline bool check_and_insert_name(name const & n, uint32_t ep) {
-        size_t idx = n.hash() & NAME_MASK;
-        size_t target = (idx + 31) & NAME_MASK;
-        for (size_t i = 0; i < 32; ++i) {
-            size_t cur = (idx + i) & NAME_MASK;
-            key_slot const & s = m_names[cur];
-            if (s.epoch < ep) {
-                target = cur;
-                break;
-            }
-            if (s.epoch == ep && (s.key == n.raw() || name::eq(s.key, n.raw()))) {
-                return true;
-            }
-        }
-        m_names[target].key   = n.raw();
-        m_names[target].epoch = ep;
-        save_obj(n.raw());
-        return false;
+        m_to_dec.clear();
+        m_in_use = false;
     }
 };
 
 static thread_local direct_mvars_tls g_direct_mvars_tls;
 
+class direct_mvars_scope {
+    using kv_slot = direct_mvars_tls::kv_slot;
+    using key_slot = direct_mvars_tls::key_slot;
+
+    direct_mvars_tls * m_tls = nullptr;
+    kv_slot *          m_levels = nullptr;
+    size_t             m_level_mask = 0, m_level_count = 0, m_level_max = 0;
+    uint32_t           m_level_ep = 0;
+    std::vector<kv_slot> m_dyn_levels;
+
+    kv_slot *          m_exprs = nullptr;
+    size_t             m_expr_mask = 0, m_expr_count = 0, m_expr_max = 0;
+    uint32_t           m_expr_ep = 0;
+    std::vector<kv_slot> m_dyn_exprs;
+
+    key_slot *         m_names = nullptr;
+    size_t             m_name_mask = 0, m_name_count = 0, m_name_max = 0;
+    uint32_t           m_name_ep = 0;
+    std::vector<key_slot> m_dyn_names;
+
+    std::vector<lean_object *> m_local_to_dec;
+
+    void grow_kv(kv_slot *& slots, size_t & mask, size_t & max_load, uint32_t & ep,
+                 std::vector<kv_slot> & dyn, size_t new_cap) {
+        std::vector<kv_slot> next(new_cap, kv_slot{nullptr, nullptr, 0});
+        size_t new_mask = new_cap - 1;
+        if (slots) {
+            size_t old_cap = mask + 1;
+            for (size_t i = 0; i < old_cap; ++i) {
+                kv_slot const & s = slots[i];
+                if (s.epoch == ep) {
+                    size_t idx = mvars_ptr_hash(s.key) & new_mask;
+                    while (next[idx].epoch != 0) idx = (idx + 1) & new_mask;
+                    next[idx] = {s.key, s.val, 1};
+                }
+            }
+        }
+        dyn = std::move(next);
+        slots = dyn.data();
+        mask = new_mask;
+        max_load = new_cap / 2;
+        ep = 1;
+    }
+
+    void grow_names(size_t new_cap) {
+        std::vector<key_slot> next(new_cap, key_slot{nullptr, 0});
+        size_t new_mask = new_cap - 1;
+        if (m_names) {
+            size_t old_cap = m_name_mask + 1;
+            for (size_t i = 0; i < old_cap; ++i) {
+                key_slot const & s = m_names[i];
+                if (s.epoch == m_name_ep) {
+                    size_t idx = TO_REF(name, s.key).hash() & new_mask;
+                    while (next[idx].epoch != 0) idx = (idx + 1) & new_mask;
+                    next[idx] = {s.key, 1};
+                }
+            }
+        }
+        m_dyn_names = std::move(next);
+        m_names = m_dyn_names.data();
+        m_name_mask = new_mask;
+        m_name_max = new_cap / 2;
+        m_name_ep = 1;
+    }
+
+public:
+    inline void save_obj(lean_object * o) {
+        lean_inc(o);
+        if (m_tls) {
+            m_tls->m_to_dec.push_back(o);
+        } else {
+            m_local_to_dec.push_back(o);
+        }
+    }
+
+    direct_mvars_scope() {
+        if (LEAN_LIKELY(!g_direct_mvars_tls.m_in_use)) {
+            uint32_t ep = g_direct_mvars_tls.acquire();
+            m_tls = &g_direct_mvars_tls;
+            m_levels = g_direct_mvars_tls.m_levels;
+            m_level_mask = direct_mvars_tls::LEVEL_MASK;
+            m_level_max = direct_mvars_tls::LEVEL_CAP / 2;
+            m_level_ep = ep;
+            m_exprs = g_direct_mvars_tls.m_exprs;
+            m_expr_mask = direct_mvars_tls::EXPR_MASK;
+            m_expr_max = direct_mvars_tls::EXPR_CAP / 2;
+            m_expr_ep = ep;
+            m_names = g_direct_mvars_tls.m_names;
+            m_name_mask = direct_mvars_tls::NAME_MASK;
+            m_name_max = direct_mvars_tls::NAME_CAP / 2;
+            m_name_ep = ep;
+        }
+    }
+
+    ~direct_mvars_scope() {
+        if (m_tls) {
+            m_tls->release();
+        }
+        for (lean_object * o : m_local_to_dec) {
+            lean_dec(o);
+        }
+    }
+
+    inline lean_object * find_level(lean_object * k) const {
+        if (!m_levels) return nullptr;
+        size_t idx = mvars_ptr_hash(k) & m_level_mask;
+        uint32_t ep = m_level_ep;
+        while (true) {
+            kv_slot const & s = m_levels[idx];
+            if (s.epoch != ep) return nullptr;
+            if (s.key == k) return s.val;
+            idx = (idx + 1) & m_level_mask;
+        }
+    }
+
+    inline void insert_level(lean_object * k, lean_object * v) {
+        if (LEAN_UNLIKELY(!m_levels)) {
+            grow_kv(m_levels, m_level_mask, m_level_max, m_level_ep, m_dyn_levels, 128);
+        } else if (LEAN_UNLIKELY(m_level_count >= m_level_max)) {
+            grow_kv(m_levels, m_level_mask, m_level_max, m_level_ep, m_dyn_levels, (m_level_mask + 1) * 2);
+        }
+        size_t idx = mvars_ptr_hash(k) & m_level_mask;
+        uint32_t ep = m_level_ep;
+        while (true) {
+            kv_slot & s = m_levels[idx];
+            if (s.epoch != ep) {
+                s.key = k; s.val = v; s.epoch = ep;
+                ++m_level_count;
+                if (v != k) save_obj(v);
+                return;
+            }
+            if (s.key == k) {
+                s.val = v;
+                if (v != k) save_obj(v);
+                return;
+            }
+            idx = (idx + 1) & m_level_mask;
+        }
+    }
+
+    inline lean_object * find_expr(lean_object * k) const {
+        if (!m_exprs) return nullptr;
+        size_t idx = mvars_ptr_hash(k) & m_expr_mask;
+        uint32_t ep = m_expr_ep;
+        while (true) {
+            kv_slot const & s = m_exprs[idx];
+            if (s.epoch != ep) return nullptr;
+            if (s.key == k) return s.val;
+            idx = (idx + 1) & m_expr_mask;
+        }
+    }
+
+    inline void insert_expr(lean_object * k, lean_object * v) {
+        if (LEAN_UNLIKELY(!m_exprs)) {
+            grow_kv(m_exprs, m_expr_mask, m_expr_max, m_expr_ep, m_dyn_exprs, 256);
+        } else if (LEAN_UNLIKELY(m_expr_count >= m_expr_max)) {
+            grow_kv(m_exprs, m_expr_mask, m_expr_max, m_expr_ep, m_dyn_exprs, (m_expr_mask + 1) * 2);
+        }
+        size_t idx = mvars_ptr_hash(k) & m_expr_mask;
+        uint32_t ep = m_expr_ep;
+        while (true) {
+            kv_slot & s = m_exprs[idx];
+            if (s.epoch != ep) {
+                s.key = k; s.val = v; s.epoch = ep;
+                ++m_expr_count;
+                if (v != k) save_obj(v);
+                return;
+            }
+            if (s.key == k) {
+                s.val = v;
+                if (v != k) save_obj(v);
+                return;
+            }
+            idx = (idx + 1) & m_expr_mask;
+        }
+    }
+
+    inline bool check_and_insert_name(name const & n) {
+        if (LEAN_UNLIKELY(!m_names)) {
+            grow_names(128);
+        } else if (LEAN_UNLIKELY(m_name_count >= m_name_max)) {
+            grow_names((m_name_mask + 1) * 2);
+        }
+        size_t idx = n.hash() & m_name_mask;
+        uint32_t ep = m_name_ep;
+        while (true) {
+            key_slot & s = m_names[idx];
+            if (s.epoch != ep) {
+                s.key = n.raw(); s.epoch = ep;
+                ++m_name_count;
+                save_obj(n.raw());
+                return false;
+            }
+            if (s.key == n.raw() || name::eq(s.key, n.raw())) {
+                return true;
+            }
+            idx = (idx + 1) & m_name_mask;
+        }
+    }
+};
+
 /* Level metavariable instantiation. */
 class instantiate_lmvars_all_fn {
-    metavar_ctx &      m_mctx;
-    direct_mvars_tls * m_tables;
-    uint32_t           m_epoch;
-    bool               m_own_scope;
+    metavar_ctx &                       m_mctx;
+    std::unique_ptr<direct_mvars_scope> m_owned_scope;
+    direct_mvars_scope *                m_tables;
 
     inline level cache(level const & l, level r, bool shared) {
         if (shared) {
-            m_tables->insert_level(l.raw(), r.raw(), m_epoch);
+            m_tables->insert_level(l.raw(), r.raw());
         }
         return r;
     }
 public:
-    instantiate_lmvars_all_fn(metavar_ctx & mctx, direct_mvars_tls * tables, uint32_t epoch, bool own_scope)
-        : m_mctx(mctx), m_tables(tables), m_epoch(epoch), m_own_scope(own_scope) {}
+    instantiate_lmvars_all_fn(metavar_ctx & mctx, direct_mvars_scope * tables)
+        : m_mctx(mctx), m_tables(tables) {}
     explicit instantiate_lmvars_all_fn(metavar_ctx & mctx)
-        : m_mctx(mctx), m_tables(g_direct_mvars_tls.enter(m_epoch)), m_own_scope(true) {}
-    ~instantiate_lmvars_all_fn() {
-        if (m_own_scope) {
-            m_tables->leave();
-        }
-    }
+        : m_mctx(mctx), m_owned_scope(std::make_unique<direct_mvars_scope>()), m_tables(m_owned_scope.get()) {}
     level visit(level const & l) {
         if (!has_mvar(l))
             return l;
         bool shared = false;
         if (is_shared(l)) {
-            if (lean_object * cached = m_tables->find_level(l.raw(), m_epoch)) {
+            if (lean_object * cached = m_tables->find_level(l.raw())) {
                 return level(cached, true);
             }
             shared = true;
@@ -323,8 +446,7 @@ public:
 
 class instantiate_direct_fn {
     metavar_ctx &             m_mctx;
-    direct_mvars_tls *        m_tables;
-    uint32_t                  m_epoch;
+    direct_mvars_scope        m_tables;
     instantiate_lmvars_all_fn m_level_fn;
     /* Set to true when a delayed-assigned MVar with an assigned pending MVar
        is encountered. Pass 2 is needed to resolve or write back such MVars. */
@@ -340,7 +462,7 @@ class instantiate_direct_fn {
 
     inline expr cache(expr const & e, expr r, bool shared) {
         if (shared) {
-            m_tables->insert_expr(e.raw(), r.raw(), m_epoch);
+            m_tables.insert_expr(e.raw(), r.raw());
         }
         return r;
     }
@@ -353,12 +475,12 @@ class instantiate_direct_fn {
             return optional<expr>();
         }
         expr a(r.get_val());
-        if (!has_mvar(a) || m_tables->check_and_insert_name(mid, m_epoch)) {
+        if (!has_mvar(a) || m_tables.check_and_insert_name(mid)) {
             return optional<expr>(a);
         }
         expr a_new = visit(a);
         if (!is_eqp(a, a_new)) {
-            m_tables->save_obj(a.raw());
+            m_tables.save_obj(a.raw());
             assign_mvar(m_mctx, mid, a_new);
         }
         return optional<expr>(a_new);
@@ -428,10 +550,7 @@ class instantiate_direct_fn {
 
 public:
     instantiate_direct_fn(metavar_ctx & mctx)
-        : m_mctx(mctx), m_tables(g_direct_mvars_tls.enter(m_epoch)), m_level_fn(mctx, m_tables, m_epoch, false), m_has_updateable_delayed(false) {}
-    ~instantiate_direct_fn() {
-        m_tables->leave();
-    }
+        : m_mctx(mctx), m_level_fn(mctx, &m_tables), m_has_updateable_delayed(false) {}
     bool has_updateable_delayed() const { return m_has_updateable_delayed; }
 
     expr visit(expr const & e) {
@@ -439,7 +558,7 @@ public:
             return e;
         bool shared = false;
         if (is_shared(e)) {
-            if (lean_object * cached = m_tables->find_expr(e.raw(), m_epoch)) {
+            if (lean_object * cached = m_tables.find_expr(e.raw())) {
                 return expr(cached, true);
             }
             shared = true;
@@ -1057,6 +1176,7 @@ extern "C" uint8_t lean_expr_eqv(b_lean_obj_arg a, b_lean_obj_arg b);
 struct depends_on_tls {
     static constexpr size_t CAP  = 65536;
     static constexpr size_t MASK = CAP - 1;
+    static constexpr size_t MAX_LOAD = CAP / 2;
 
     struct slot {
         lean_object * key;
@@ -1066,15 +1186,20 @@ struct depends_on_tls {
 
     slot     m_slots[CAP];
     uint32_t m_epoch = 0;
+    bool     m_in_use = false;
 
-    slot * enter(uint32_t & out_ep) {
+    uint32_t acquire() {
         uint32_t ep = ++m_epoch;
         if (LEAN_UNLIKELY(ep == 0)) {
             for (size_t i = 0; i < CAP; ++i) m_slots[i].epoch = 0;
             ep = m_epoch = 1;
         }
-        out_ep = ep;
-        return m_slots;
+        m_in_use = true;
+        return ep;
+    }
+
+    void release() {
+        m_in_use = false;
     }
 };
 
@@ -1101,17 +1226,57 @@ static inline lean_object * get_app_fn_mvar_raw(lean_object * e) {
 }
 
 struct depends_on_fn {
-    lean_object *             m_pf;
-    lean_object *             m_pm;
-    lean_object *             m_mctx;
-    depends_on_tls::slot *    m_slots;
-    uint32_t                  m_epoch;
-    buffer<lean_object *, 16> m_temps;
+    lean_object *                     m_pf;
+    lean_object *                     m_pm;
+    lean_object *                     m_mctx;
+    depends_on_tls::slot *            m_slots = nullptr;
+    size_t                            m_mask = 0;
+    size_t                            m_count = 0;
+    size_t                            m_max_load = 0;
+    uint32_t                          m_epoch = 0;
+    bool                              m_owns_tls = false;
+    std::vector<depends_on_tls::slot> m_dyn;
+    buffer<lean_object *, 16>         m_temps;
+
+    void grow(size_t new_cap) {
+        std::vector<depends_on_tls::slot> next(new_cap, depends_on_tls::slot{nullptr, 0, 0});
+        size_t new_mask = new_cap - 1;
+        if (m_slots) {
+            size_t old_cap = m_mask + 1;
+            uint32_t ep = m_epoch;
+            for (size_t i = 0; i < old_cap; ++i) {
+                depends_on_tls::slot const & s = m_slots[i];
+                if (s.epoch == ep) {
+                    size_t idx = s.hash & new_mask;
+                    while (next[idx].epoch != 0) idx = (idx + 1) & new_mask;
+                    next[idx] = {s.key, s.hash, 1};
+                }
+            }
+            if (m_owns_tls) {
+                g_depends_on_tls.release();
+                m_owns_tls = false;
+            }
+        }
+        m_dyn = std::move(next);
+        m_slots = m_dyn.data();
+        m_mask = new_mask;
+        m_max_load = new_cap / 2;
+        m_epoch = 1;
+    }
 
     depends_on_fn(lean_object * pf, lean_object * pm, lean_object * mctx)
-        : m_pf(pf), m_pm(pm), m_mctx(mctx), m_slots(g_depends_on_tls.enter(m_epoch)) {}
+        : m_pf(pf), m_pm(pm), m_mctx(mctx) {
+        if (LEAN_LIKELY(!g_depends_on_tls.m_in_use)) {
+            m_epoch = g_depends_on_tls.acquire();
+            m_slots = g_depends_on_tls.m_slots;
+            m_mask = depends_on_tls::MASK;
+            m_max_load = depends_on_tls::MAX_LOAD;
+            m_owns_tls = true;
+        }
+    }
 
     ~depends_on_fn() {
+        if (m_owns_tls) g_depends_on_tls.release();
         for (lean_object * o : m_temps) {
             lean_dec(o);
         }
@@ -1122,26 +1287,29 @@ struct depends_on_fn {
         if ((d & (3ULL << 40)) == 0) {
             return false;
         }
+        if (LEAN_UNLIKELY(!m_slots)) {
+            grow(256);
+        } else if (LEAN_UNLIKELY(m_count >= m_max_load)) {
+            grow((m_mask + 1) * 2);
+        }
         uint32_t h = static_cast<uint32_t>(d);
         uint32_t ep = m_epoch;
         depends_on_tls::slot * slots = m_slots;
-        size_t idx = h & depends_on_tls::MASK;
-        size_t target = (idx + 31) & depends_on_tls::MASK;
-        for (size_t i = 0; i < 32; ++i) {
-            size_t cur = (idx + i) & depends_on_tls::MASK;
-            depends_on_tls::slot const & s = slots[cur];
+        size_t idx = h & m_mask;
+        while (true) {
+            depends_on_tls::slot & s = slots[idx];
             if (s.epoch != ep) {
-                target = cur;
-                break;
+                s.key   = e;
+                s.hash  = h;
+                s.epoch = ep;
+                ++m_count;
+                return true;
             }
             if (s.key == e || (s.hash == h && lean_expr_eqv(s.key, e))) {
                 return false;
             }
+            idx = (idx + 1) & m_mask;
         }
-        slots[target].key   = e;
-        slots[target].hash  = h;
-        slots[target].epoch = ep;
-        return true;
     }
 
     inline bool eval_pred(lean_object * pred, lean_object * id) {

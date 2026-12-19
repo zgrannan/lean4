@@ -272,14 +272,13 @@ expr apply_beta(expr f, size_t num_rev_args, expr const * rev_args, bool preserv
 }
 
 class instantiate_beta_rev_fn {
-    replace_cache &  m_cache;
-    size_t           m_n;
-    object * const * m_subst;
-    uint32_t         m_epoch;
+    replace_cache_scope m_cache;
+    size_t              m_n;
+    object * const *    m_subst;
 
     expr save_result(expr const & e, unsigned offset, expr r, bool shared) {
         if (shared) {
-            m_cache.insert(e.raw(), offset, m_epoch, r.raw());
+            m_cache.insert(e.raw(), offset, r.raw());
         }
         return r;
     }
@@ -315,7 +314,7 @@ class instantiate_beta_rev_fn {
         if (is_app(e)) {
             bool shared = false;
             if (!is_likely_unshared(e)) {
-                if (lean_object * cached = m_cache.find(e.raw(), offset, m_epoch))
+                if (lean_object * cached = m_cache.find(e.raw(), offset))
                     return expr(cached, true);
                 shared = true;
             }
@@ -334,7 +333,7 @@ class instantiate_beta_rev_fn {
             return visit_bvar(e, offset);
         bool shared = false;
         if (!is_likely_unshared(e)) {
-            if (lean_object * cached = m_cache.find(e.raw(), offset, m_epoch))
+            if (lean_object * cached = m_cache.find(e.raw(), offset))
                 return expr(cached, true);
             shared = true;
         }
@@ -387,13 +386,8 @@ class instantiate_beta_rev_fn {
 
 public:
     instantiate_beta_rev_fn(size_t n, object * const * subst):
-        m_cache(get_thread_replace_cache()),
         m_n(n),
-        m_subst(subst),
-        m_epoch(m_cache.enter()) {}
-    ~instantiate_beta_rev_fn() {
-        m_cache.leave();
-    }
+        m_subst(subst) {}
     expr operator()(expr const & e) { return visit(e, 0); }
 };
 

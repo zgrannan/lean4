@@ -17,19 +17,31 @@ Author: Leonardo de Moura
 
 namespace lean {
 
+struct replace_slot {
+    lean_object * key;
+    lean_object * val;
+    uint32_t      offset;
+    uint32_t      epoch;
+};
+
+static inline size_t replace_hash(lean_object * key, uint32_t offset) {
+    uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key)) >> 3)
+               ^ (static_cast<uint64_t>(offset) * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h);
+}
+
 struct replace_cache {
     static constexpr size_t CAPACITY = 65536;
     static constexpr size_t MASK = CAPACITY - 1;
-    struct slot {
-        lean_object * key;
-        lean_object * val;
-        uint32_t      offset;
-        uint32_t      epoch;
-    };
-    slot                        m_slots[CAPACITY];
+    static constexpr size_t MAX_LOAD = CAPACITY / 2;
+
+    replace_slot                m_slots[CAPACITY];
     std::vector<lean_object *>  m_to_dec;
     uint32_t                    m_epoch = 0;
-    uint32_t                    m_depth = 0;
+    bool                        m_in_use = false;
 
     replace_cache() = default;
     ~replace_cache() {
@@ -39,75 +51,143 @@ struct replace_cache {
         m_to_dec.clear();
     }
 
-    uint32_t enter() {
-        if (LEAN_UNLIKELY(m_depth == 0 && m_epoch > 0xFFFF0000u)) {
+    uint32_t acquire() {
+        if (LEAN_UNLIKELY(m_epoch > 0xFFFF0000u)) {
             std::memset(m_slots, 0, sizeof(m_slots));
             m_epoch = 0;
         }
-        ++m_depth;
+        m_in_use = true;
         return ++m_epoch;
     }
 
-    void leave() {
-        lean_assert(m_depth > 0);
-        if (--m_depth == 0) {
-            for (lean_object * o : m_to_dec) {
-                lean_dec_ref(o);
-            }
-            m_to_dec.clear();
+    void release() {
+        for (lean_object * o : m_to_dec) {
+            lean_dec_ref(o);
         }
-    }
-
-    lean_object * find(lean_object * key, uint32_t offset, uint32_t my_epoch) const {
-        size_t idx = static_cast<size_t>(hash(static_cast<unsigned>((uintptr_t)key >> 3), offset)) & MASK;
-        for (unsigned i = 0; i < 4; ++i) {
-            slot const & s = m_slots[(idx + i) & MASK];
-            if (s.epoch == my_epoch) {
-                if (s.key == key && s.offset == offset)
-                    return s.val;
-            } else if (s.epoch < my_epoch) {
-                break;
-            }
-        }
-        return nullptr;
-    }
-
-    void insert(lean_object * key, uint32_t offset, uint32_t my_epoch, lean_object * val) {
-        if (!lean_is_scalar(val) && lean_has_rc(val)) {
-            lean_inc_ref(val);
-            m_to_dec.push_back(val);
-        }
-        size_t idx = static_cast<size_t>(hash(static_cast<unsigned>((uintptr_t)key >> 3), offset)) & MASK;
-        for (unsigned i = 0; i < 3; ++i) {
-            slot & s = m_slots[(idx + i) & MASK];
-            if (s.epoch != my_epoch) {
-                s.key    = key;
-                s.val    = val;
-                s.offset = offset;
-                s.epoch  = my_epoch;
-                return;
-            }
-        }
-        slot & s = m_slots[(idx + 3) & MASK];
-        s.key    = key;
-        s.val    = val;
-        s.offset = offset;
-        s.epoch  = my_epoch;
+        m_to_dec.clear();
+        m_in_use = false;
     }
 };
 
 replace_cache & get_thread_replace_cache();
 
+class replace_cache_scope {
+    replace_cache *            m_tls = nullptr;
+    replace_slot *             m_slots = nullptr;
+    size_t                     m_mask = 0;
+    size_t                     m_count = 0;
+    size_t                     m_max_load = 0;
+    uint32_t                   m_epoch = 0;
+    std::vector<replace_slot>  m_dyn;
+    std::vector<lean_object *> m_local_to_dec;
+
+    void grow(size_t new_cap) {
+        std::vector<replace_slot> next(new_cap, replace_slot{nullptr, nullptr, 0, 0});
+        size_t new_mask = new_cap - 1;
+        if (m_slots) {
+            size_t old_cap = m_mask + 1;
+            uint32_t ep = m_epoch;
+            for (size_t i = 0; i < old_cap; ++i) {
+                replace_slot const & s = m_slots[i];
+                if (s.epoch == ep) {
+                    size_t idx = replace_hash(s.key, s.offset) & new_mask;
+                    while (next[idx].epoch != 0) idx = (idx + 1) & new_mask;
+                    next[idx] = {s.key, s.val, s.offset, 1};
+                }
+            }
+            if (m_tls) {
+                m_local_to_dec.swap(m_tls->m_to_dec);
+                m_tls->m_in_use = false;
+                m_tls = nullptr;
+            }
+        }
+        m_dyn = std::move(next);
+        m_slots = m_dyn.data();
+        m_mask = new_mask;
+        m_max_load = new_cap / 2;
+        m_epoch = 1;
+    }
+
+    void init() {
+        replace_cache & tls = get_thread_replace_cache();
+        if (LEAN_LIKELY(!tls.m_in_use)) {
+            m_epoch = tls.acquire();
+            m_tls = &tls;
+            m_slots = tls.m_slots;
+            m_mask = replace_cache::MASK;
+            m_max_load = replace_cache::MAX_LOAD;
+        } else {
+            grow(256);
+        }
+    }
+
+public:
+    replace_cache_scope() = default;
+    ~replace_cache_scope() {
+        if (m_tls) {
+            m_tls->release();
+        } else if (!m_local_to_dec.empty()) {
+            for (lean_object * o : m_local_to_dec) {
+                lean_dec_ref(o);
+            }
+        }
+    }
+
+    lean_object * find(lean_object * key, uint32_t offset) const {
+        if (!m_slots) return nullptr;
+        size_t idx = replace_hash(key, offset) & m_mask;
+        uint32_t ep = m_epoch;
+        while (true) {
+            replace_slot const & s = m_slots[idx];
+            if (s.epoch != ep) return nullptr;
+            if (s.key == key && s.offset == offset) return s.val;
+            idx = (idx + 1) & m_mask;
+        }
+    }
+
+    void insert(lean_object * key, uint32_t offset, lean_object * val) {
+        if (LEAN_UNLIKELY(!m_slots)) init();
+        if (LEAN_UNLIKELY(m_count >= m_max_load)) {
+            grow((m_mask + 1) * 2);
+        }
+        if (!lean_is_scalar(val) && lean_has_rc(val)) {
+            lean_inc_ref(val);
+            if (m_tls) {
+                m_tls->m_to_dec.push_back(val);
+            } else {
+                m_local_to_dec.push_back(val);
+            }
+        }
+        size_t idx = replace_hash(key, offset) & m_mask;
+        uint32_t ep = m_epoch;
+        while (true) {
+            replace_slot & s = m_slots[idx];
+            if (s.epoch != ep) {
+                s.key    = key;
+                s.val    = val;
+                s.offset = offset;
+                s.epoch  = ep;
+                ++m_count;
+                return;
+            }
+            if (s.key == key && s.offset == offset) {
+                s.val = val;
+                return;
+            }
+            idx = (idx + 1) & m_mask;
+        }
+    }
+};
+
 template<typename Policy>
 class replace_custom_fn {
-    replace_cache & m_cache;
-    Policy const &  m_policy;
-    uint32_t        m_epoch;
-    bool            m_use_cache;
+    replace_cache_scope m_cache;
+    Policy const &      m_policy;
+    bool                m_use_cache;
 
     expr save_result(expr const & e, unsigned offset, expr r, bool shared) {
         if (shared) {
-            m_cache.insert(e.raw(), offset, m_epoch, r.raw());
+            m_cache.insert(e.raw(), offset, r.raw());
         }
         return r;
     }
@@ -121,7 +201,7 @@ class replace_custom_fn {
         }
         bool shared = false;
         if (m_use_cache && !is_likely_unshared(e)) {
-            if (lean_object * cached = m_cache.find(e.raw(), offset, m_epoch)) {
+            if (lean_object * cached = m_cache.find(e.raw(), offset)) {
                 return expr(cached, true);
             }
             shared = true;
@@ -165,13 +245,8 @@ class replace_custom_fn {
     }
 public:
     replace_custom_fn(Policy const & policy, bool use_cache = true):
-        m_cache(get_thread_replace_cache()),
         m_policy(policy),
-        m_epoch(m_cache.enter()),
         m_use_cache(use_cache) {}
-    ~replace_custom_fn() {
-        m_cache.leave();
-    }
     expr operator()(expr const & e) { return apply(e, 0); }
 };
 
