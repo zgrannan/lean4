@@ -490,7 +490,7 @@ struct lparams_cache {
         unsigned h = 23;
         levels const * it = &ls;
         while (!is_nil(*it)) {
-            h = hash(h, head(*it).hash());
+            h = static_cast<unsigned>(hash(h, head(*it).hash()));
             it = &tail(*it);
         }
         return h;
@@ -549,7 +549,8 @@ expr instantiate_lparams(expr const & e, names const & lps, levels const & ls) {
 }
 
 static expr instantiate_lparams_cached(expr const & e, names const & lps, levels const & ls) {
-    unsigned h = hash(static_cast<unsigned>((uintptr_t)e.raw() >> 3), lparams_cache::hash_levels(ls));
+    auto key = static_cast<unsigned>((uintptr_t)e.raw() >> 3);
+    auto h = static_cast<unsigned>(hash(key, lparams_cache::hash_levels(ls)));
     if (lean_object * cached = g_lparams_cache.find(e, lps, ls, h)) {
         return expr(cached, true);
     }

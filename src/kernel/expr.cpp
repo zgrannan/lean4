@@ -211,8 +211,8 @@ struct kernel_arena {
     ~kernel_arena() {
         if (getenv("LEAN_PRINT_ARENA_STATS") && m_total_scopes > 0) {
             fprintf(stderr, "[kernel_arena] scopes=%zu peak_bytes=%zu (%.2f KB) total_alloc_bytes=%zu (%.2f MB)\n",
-                    m_total_scopes, m_peak_bytes, m_peak_bytes / 1024.0,
-                    m_total_alloc_bytes, m_total_alloc_bytes / (1024.0 * 1024.0));
+                    m_total_scopes, m_peak_bytes, static_cast<double>(m_peak_bytes) / 1024.0,
+                    m_total_alloc_bytes, static_cast<double>(m_total_alloc_bytes) / (1024.0 * 1024.0));
         }
         for (object * o : m_heap_refs) lean_dec_ref(o);
         for (object * o : m_retained_heap_refs) lean_dec_ref(o);
@@ -286,7 +286,8 @@ struct kernel_arena {
             for (size_t i = 0; i <= m_curr_slab && i < m_slabs.size(); ++i) {
                 m_retained_slabs.push_back(m_slabs[i]);
             }
-            m_slabs.erase(m_slabs.begin(), m_slabs.begin() + std::min(m_curr_slab + 1, m_slabs.size()));
+            auto count = std::min(m_curr_slab + 1, m_slabs.size());
+            m_slabs.erase(m_slabs.begin(), m_slabs.begin() + static_cast<decltype(m_slabs)::difference_type>(count));
             m_retained_heap_refs.insert(m_retained_heap_refs.end(), m_heap_refs.begin(), m_heap_refs.end());
             m_heap_refs.clear();
             m_retain_on_exit = false;

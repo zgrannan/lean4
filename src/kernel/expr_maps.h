@@ -231,8 +231,7 @@ public:
         if (!m_slots) return false;
         unsigned ha = hash(a);
         unsigned hb = hash(b);
-        unsigned h  = hash(ha, hb);
-        size_t idx  = h & m_mask;
+        size_t idx = hash(ha, hb) & m_mask;
         while (true) {
             lean_object * fa = m_slots[idx].first;
             if (!fa) return false;
@@ -253,8 +252,7 @@ public:
         }
         unsigned ha = hash(a);
         unsigned hb = hash(b);
-        unsigned h  = hash(ha, hb);
-        size_t idx  = h & m_mask;
+        size_t idx = hash(ha, hb) & m_mask;
         while (true) {
             lean_object * fa = m_slots[idx].first;
             if (!fa) {
