@@ -3030,18 +3030,13 @@ private def implicitInit : Array Import :=
 private structure PreloadedImports where
   initPrefix : ImportState
   library : ImportState
+  reportReuse : Bool → BaseIO Unit
 deriving Nonempty
 
 private builtin_initialize preloadedImports : IO.Ref (Option PreloadedImports) ← IO.mkRef none
 
-private builtin_initialize reusedWithPlugins : IO.Ref (Option Bool) ← IO.mkRef none
-
-@[export lean_reused_imports_with_plugins]
-private def getImportReuse : BaseIO (Option Bool) :=
-  reusedWithPlugins.get
-
 @[export lean_preload_imports]
-private def preloadImports : IO Unit := do
+private def preloadImports (reportReuse : Bool → BaseIO Unit) : IO Unit := do
   -- A worker resolves the project's LEAN_PATH only after the fork.
   searchPathRef.set (← getBuiltinSearchPath (← getBuildDir))
   let plan : ImportPlan := { level := .exported, irSig := false, codegen := true, mode := .preload }
@@ -3049,7 +3044,7 @@ private def preloadImports : IO Unit := do
   let extra : Array Import := #[{module := `Std, isMeta := true}, {module := `Lean, isMeta := true}]
   let (_, cache) ← importWithPlan extra {} true plan |>.run s
   IO.eprintln s!"shared Lean: preloaded {s.moduleNames.size} Init modules, {cache.moduleNames.size} total"
-  let shared : PreloadedImports := { initPrefix := s, library := cache }
+  let shared : PreloadedImports := { initPrefix := s, library := cache, reportReuse }
   preloadedImports.set (some (← unsafe Runtime.markPersistent shared))
 
 /--
@@ -3090,7 +3085,7 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
         for (pkg, root) in shared.initPrefix.rootDirs do
           unless (← path.findRootWithExt "olean" (.mkSimple pkg)) == some root do
             throw <| IO.userError s!"project shadows preloaded package {pkg}"
-        reusedWithPlugins.modify fun previous => some (previous == some true || !plugins.isEmpty)
+        shared.reportReuse (!plugins.isEmpty)
         pure (shared.initPrefix, imports.extract implicitInit.size imports.size, ImportMode.worker shared.library)
       | none => pure (default, imports, ImportMode.ordinary)
     let (_, s) ← importWithPlan rest arts (level < .private)

@@ -106,7 +106,7 @@ jobs:
           changed=$(gh api "repos/$GITHUB_REPOSITORY/compare/$rev...$GITHUB_SHA" --paginate \
             --jq '.files[].filename' | grep '^src/' || true)
           if [ -n "$changed" ]; then
-            echo "::warning::sources changed since the profile was recorded at $rev; record it again: $(echo $changed | head -c 400)"
+            echo "::warning::sources changed since the profile was recorded at $rev; record it again: $(echo "${changed//$'\n'/ }" | head -c 400)"
           fi
 
       - name: Configure

@@ -290,16 +290,20 @@ static void report_task_get_blocked_time(std::chrono::nanoseconds d) {
 static int run_compiler(int argc, char ** argv, second_duration init_time);
 
 #ifdef __linux__
-extern "C" object * lean_preload_imports();
-extern "C" object * lean_reused_imports_with_plugins();
+extern "C" object * lean_preload_imports(obj_arg report_reuse);
+
+// Record reuse at import time because Lean.shellMain normally calls IO.Process.exit.
+static obj_res report_import_reuse(obj_arg has_plugins, obj_arg /* world */) {
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (!reported.test_and_set())
+        shared_build::reused(unbox(has_plugins));
+    return box(0);
+}
 
 static int compile_worker(int argc, char ** argv) {
     auto start = std::chrono::steady_clock::now();
     start_runtime_threads();
     int rc = run_compiler(argc, argv, std::chrono::steady_clock::now() - start);
-    option_ref<object_ref> reuse(lean_reused_imports_with_plugins());
-    if (reuse)
-        shared_build::reused(unbox(reuse.get_val().raw()));
     // The worker exits without unwinding the parent's initializer.
     lean::finalize();
     lean_finalize_for_exit_with_code(rc);
@@ -346,7 +350,8 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
         defer_runtime_threads();
         lean::initializer init;
         try {
-            consume_io_result(lean_preload_imports());
+            auto report = lean_alloc_closure(reinterpret_cast<void *>(report_import_reuse), 2, 0);
+            consume_io_result(lean_preload_imports(report));
         } catch (lean::throwable & ex) {
             std::cerr << "error: " << ex.what() << std::endl;
             return EXIT_FAILURE;
