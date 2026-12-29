@@ -67,6 +67,8 @@ public def compileLeanModule
   IO.FS.writeFile setupFile (toJson setup).pretty
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
+  if Platform.isLinux && (← IO.getEnv "LEAN_SHARED_BUILD").isSome then
+    args := args.insertIdx 0 "--shared-worker"
   withLogErrorPos do
   let out ← rawProc {
     args

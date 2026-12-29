@@ -2534,14 +2534,17 @@ private unsafe def readPartOrExplain (mod : Name) (fname : System.FilePath)
       throw <| IO.userError s!"object file '{fname}' of module {mod} does not exist"
     throw e
 
-private def readModuleDataPartsOfMod (mod : Name) : ImportStateM (Array (ModuleData × CompactedRegion)) := do
+private def readModuleDataPartsOfMod (mod : Name) (level : OLeanLevel)
+    (loaded : Array (ModuleData × CompactedRegion)) :
+    ImportStateM (Array (ModuleData × CompactedRegion)) := do
   let stem := modToPathStem (← findRootDirCached mod) mod
-  let main ← unsafe readPartOrExplain mod ⟨stem ++ ".olean"⟩ #[]
-  if !main.1.isModule then
+  let main ← if let some main := loaded[0]? then pure main else
+    unsafe readPartOrExplain mod ⟨stem ++ ".olean"⟩ #[]
+  if !main.1.isModule || level == .exported then
     return #[main]
-  -- Opportunistically load all available parts.
-  -- Necessary because the import level may be upgraded a later import.
-  let server ← unsafe CompactedRegion.read (α := ModuleData) ⟨stem ++ ".olean.server"⟩ #[main.2]
+  let server ← if let some server := loaded[1]? then pure server else
+    unsafe CompactedRegion.read (α := ModuleData) ⟨stem ++ ".olean.server"⟩ #[main.2]
+  if level == .server then return #[main, server]
   let priv ← unsafe CompactedRegion.read (α := ModuleData) ⟨stem ++ ".olean.private"⟩ #[main.2, server.2]
   return #[main, server, priv]
 
@@ -2570,19 +2573,35 @@ private def readIRPartsOfMod (mod : Name) (full := true)
   let ir ← unsafe CompactedRegion.read (α := ModuleData) ⟨stem ++ ".ir"⟩ #[irSig.2]
   return #[irSig, ir]
 
-partial def importModulesCore
-    (imports : Array Import) (globalLevel : OLeanLevel := .private)
-    (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
-    -- leanir: ensure (at least) `.ir.sig` is loaded for every module with data; also ignore `meta`
-    -- on imports
-    (loadIRSig : Bool := false)
-    -- in-process codegen (`compiler.postponeCompile = false`): like `loadIRSig`, load `.ir.sig` for
-    -- every module with data so imported LCNF signatures/bodies are available, but *keep* loading
-    -- transitive `meta` IR (do not suppress `needsIRTrans`) since elaboration still runs meta code
-    (loadCodegenIR : Bool := false) :
+private inductive ImportMode where
+  | ordinary
+  | preload
+  | worker (cache : ImportState)
+
+private structure ImportPlan where
+  level : OLeanLevel
+  irSig : Bool
+  codegen : Bool
+  mode : ImportMode := .ordinary
+
+private def ImportPlan.deferredParts (plan : ImportPlan) : Bool :=
+  match plan.mode with
+  | .ordinary => false
+  | .preload | .worker _ => true
+
+private def ImportPlan.lookup? (plan : ImportPlan) (mod : Name) : ImportStateM (Option ImportedModule) := do
+  let .worker cache := plan.mode | return none
+  let some entry := cache.moduleNameMap[mod]? | return none
+  let pkg := mod.getRoot.toString (escape := false)
+  unless cache.rootDirs[pkg]? == some (← findRootDirCached mod) do
+    throw <| IO.userError s!"project shadows preloaded package {pkg}"
+  return some entry
+
+private partial def importWithPlan (imports : Array Import) (arts : NameMap ImportArtifacts)
+    (isExported : Bool) (plan : ImportPlan) :
     ImportStateM Unit := do
   go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
-  if globalLevel < .private then
+  if plan.level < .private then
     for i in imports do
       if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
         if !mod.isModule then
@@ -2645,6 +2664,9 @@ the module map.
 -/
 where
   go (imports : Array Import) (importAll isExported needsData needsIRTrans : Bool) := do
+    let globalLevel := plan.level
+    let loadIRSig := plan.irSig
+    let loadCodegenIR := plan.codegen
     for i in imports do
       -- `B > none`?
       let needsData := needsData && (i.isExported || importAll)
@@ -2681,7 +2703,10 @@ where
         let needsFullIR := needsIRTrans || importAll
         let needsIR := needsFullIR || ((loadIRSig || loadCodegenIR) && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
-        let parts ← if needsData && mod.parts.isEmpty then loadData i else pure mod.parts
+        let upgrade := importAll && !mod.importAll && plan.deferredParts
+        let parts ← if needsData && (mod.parts.isEmpty || upgrade) then
+            loadData i importAll mod.parts
+          else pure mod.parts
         let irParts ←
           if needsIR && (mod.irParts.isEmpty || needsFullIR && mod.irParts.size < 2) then
             loadIR i needsFullIR mod.irParts
@@ -2696,7 +2721,7 @@ where
         continue
 
       -- newly discovered module
-      let parts ← if needsData then loadData i else pure #[]
+      let parts ← if needsData then loadData i importAll else pure #[]
       let irParts ← if needsIR then loadIR i needsFullIR else pure #[]
       let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
       goRec mod
@@ -2705,14 +2730,22 @@ where
         moduleNames := s.moduleNames.push i.module
       }
   -- .olean + .olean.server (optional) + .olean.private (optional)
-  loadData i := do
+  loadData i (importAll : Bool) (loaded : Array (ModuleData × CompactedRegion) := #[]) := do
+    let globalLevel := plan.level
     if let some arts := arts.find? i.module then
+      unless loaded.isEmpty do return loaded
       -- Opportunistically load all available parts.
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       let fnames := arts.oleanParts (inServer := globalLevel ≥ .server)
       readModuleDataParts fnames
     else
-      readModuleDataPartsOfMod i.module
+      if let some entry ← plan.lookup? i.module then
+        if let some main := entry.parts[0]? then
+          if !importAll then return #[main]
+          if entry.importAll then return entry.parts
+          return ← readModuleDataPartsOfMod i.module .private entry.parts
+      let level := if plan.deferredParts && !importAll then globalLevel else .private
+      readModuleDataPartsOfMod i.module level loaded
   -- .ir.sig + .ir (optional)
   loadIR i (full : Bool) (loaded : Array (ModuleData × CompactedRegion) := #[]) := do
     if let some arts := arts.find? i.module then
@@ -2720,7 +2753,26 @@ where
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       if loaded.isEmpty then readModuleDataParts arts.irParts else pure loaded
     else
+      if let some entry ← plan.lookup? i.module then
+        if let some sig := entry.irParts[0]? then
+          if !full then return #[sig]
+          if entry.irParts.size == 2 then return entry.irParts
+          return ← readIRPartsOfMod i.module true entry.irParts
       readIRPartsOfMod i.module full loaded
+
+def importModulesCore
+    (imports : Array Import) (globalLevel : OLeanLevel := .private)
+    (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
+    -- leanir: ensure (at least) `.ir.sig` is loaded for every module with data; also ignore `meta`
+    -- on imports
+    (loadIRSig : Bool := false)
+    -- in-process codegen (`compiler.postponeCompile = false`): like `loadIRSig`, load `.ir.sig` for
+    -- every module with data so imported LCNF signatures/bodies are available, but *keep* loading
+    -- transitive `meta` IR (do not suppress `needsIRTrans`) since elaboration still runs meta code
+    (loadCodegenIR : Bool := false) :
+    ImportStateM Unit :=
+  importWithPlan imports arts isExported
+    { level := globalLevel, irSig := loadIRSig, codegen := loadCodegenIR }
 
 /--
 Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially
@@ -2972,6 +3024,29 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     realizeMapRef := (← IO.mkRef {})
   } }
 
+private def implicitInit : Array Import :=
+  #[{ module := `Init }, { module := `Init, isMeta := true }]
+
+private structure PreloadedImports where
+  initPrefix : ImportState
+  library : ImportState
+  reportReuse : Bool → BaseIO Unit
+deriving Nonempty
+
+private builtin_initialize preloadedImports : IO.Ref (Option PreloadedImports) ← IO.mkRef none
+
+@[export lean_preload_imports]
+private def preloadImports (reportReuse : Bool → BaseIO Unit) : IO Unit := do
+  -- A worker resolves the project's LEAN_PATH only after the fork.
+  searchPathRef.set (← getBuiltinSearchPath (← getBuildDir))
+  let plan : ImportPlan := { level := .exported, irSig := false, codegen := true, mode := .preload }
+  let (_, s) ← importWithPlan implicitInit {} true plan |>.run
+  let extra : Array Import := #[{module := `Std, isMeta := true}, {module := `Lean, isMeta := true}]
+  let (_, cache) ← importWithPlan extra {} true plan |>.run s
+  IO.eprintln s!"shared Lean: preloaded {s.moduleNames.size} Init modules, {cache.moduleNames.size} total"
+  let shared : PreloadedImports := { initPrefix := s, library := cache, reportReuse }
+  preloadedImports.set (some (← unsafe Runtime.markPersistent shared))
+
 /--
 Creates environment object from given imports.
 
@@ -3000,7 +3075,21 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
       throw <| IO.userError "import failed, trying to import module with anonymous name"
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
-    let (_, s) ← importModulesCore (globalLevel := level) (loadCodegenIR := loadCodegenIR) imports arts |>.run
+    let start ← if leakEnv && level == .exported && loadCodegenIR &&
+        imports.extract 0 implicitInit.size == implicitInit then preloadedImports.get else pure none
+    let (base, rest, mode) ← match start with
+      | some shared => do
+        if shared.initPrefix.moduleNames.any (arts.contains ·) then
+          throw <| IO.userError "project overrides a preloaded Init module"
+        let path ← searchPathRef.get
+        for (pkg, root) in shared.initPrefix.rootDirs do
+          unless (← path.findRootWithExt "olean" (.mkSimple pkg)) == some root do
+            throw <| IO.userError s!"project shadows preloaded package {pkg}"
+        shared.reportReuse (!plugins.isEmpty)
+        pure (shared.initPrefix, imports.extract implicitInit.size imports.size, ImportMode.worker shared.library)
+      | none => pure (default, imports, ImportMode.ordinary)
+    let (_, s) ← importWithPlan rest arts (level < .private)
+      { level, irSig := false, codegen := loadCodegenIR, mode } |>.run base
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level) (loadCodegenIR := loadCodegenIR)
       s imports opts trustLevel
 

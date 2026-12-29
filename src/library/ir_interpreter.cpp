@@ -517,14 +517,11 @@ struct param_meta {
 struct ccode;
 
 struct symbol_cache_entry {
-    // looking up IR from .oleans is slow enough to warrant its own cache; but as local IR can
-    // be backtracked, entries for non-persistent declarations need to be local to an interpreter.
     decl m_decl;
     decl_mod m_mod = 0;
     native_symbol_cache_entry m_native;
-    // whether `m_decl` lives forever (compacted region or marked persistent), in which case the
-    // entry may be shared by all interpreters of the thread
-    bool m_persistent = false;
+    // A cached lakefile has persistent local IR, but different lakefiles reuse the same declaration names.
+    bool m_shareable = false;
     type m_ret_type = type::Object;
     std::vector<param_meta> m_params;
     // compiled form of `m_decl`, once decided (see `interpreter::entry_code`)
@@ -994,7 +991,7 @@ class interpreter {
     };
     // caches values of nullary functions ("constants")
     name_hash_map<constant_cache_entry> m_constant_cache;
-    // caches symbol lookup successes _and_ failures of non-persistent declarations
+    // Symbols local to this interpreter.
     name_hash_map<symbol_cache_entry> m_symbol_cache;
 
     /** \brief Get current stack frame */
@@ -1432,11 +1429,11 @@ private:
             e.m_params.push_back({ param_type(p), param_borrow(p), type_is_scalar(param_type(p)) });
         }
         e.m_ret_type = decl_type(e.m_decl);
-        e.m_persistent = is_persistent_object(e.m_decl.raw());
+        e.m_shareable = e.m_mod != 0 && is_persistent_object(e.m_decl.raw());
     }
 
     /** \brief Return cached lookup result for given unmangled function name in the current binary.
-        Entries of persistent declarations are shared by all interpreters of the thread. */
+        Interpreters on the same thread share entries for persistent imports. */
     symbol_cache_entry & lookup_symbol_ref(name const & fn, b_obj_arg mod = box(0)) {
         tl_ir_state & st = tl_state();
         auto te = st.m_syms.find(fn);
@@ -1492,7 +1489,7 @@ private:
 
     symbol_cache_entry & insert_entry(tl_ir_state & st, name const & fn, symbol_cache_entry & e_new) {
         fill_entry_meta(e_new);
-        if (e_new.m_persistent) {
+        if (e_new.m_shareable) {
             symbol_cache_entry * p = new symbol_cache_entry(e_new);
             st.m_syms.insert({ fn, p });
             return *p;
@@ -1791,7 +1788,7 @@ private:
         symbol_cache_entry * sp = n->m_sym;
         if (LEAN_UNLIKELY(!sp)) {
             sp = &lookup_symbol_ref(n->m_fn, n->m_mod.raw());
-            if (sp->m_persistent) const_cast<cnode *>(n)->m_sym = sp;
+            if (sp->m_shareable) const_cast<cnode *>(n)->m_sym = sp;
         }
         symbol_cache_entry & sym = *sp;
         if (sym.m_native.m_addr) {
@@ -1910,7 +1907,7 @@ private:
                 symbol_cache_entry * s = n->m_sym;
                 if (LEAN_UNLIKELY(!s)) {
                     s = &lookup_symbol_ref(n->m_fn, n->m_mod.raw());
-                    if (s->m_persistent) const_cast<cnode *>(n)->m_sym = s;
+                    if (s->m_shareable) const_cast<cnode *>(n)->m_sym = s;
                 }
                 value r = call_node(*s, n, bp);
                 LEAN_IR_REFRESH();

@@ -8,6 +8,8 @@ Author: Leonardo de Moura
 #include <lean/lean.h>
 
 namespace lean {
+void defer_runtime_threads();
+void start_runtime_threads();
 LEAN_EXPORT void initialize_runtime_module();
 LEAN_EXPORT void finalize_runtime_module();
 }
