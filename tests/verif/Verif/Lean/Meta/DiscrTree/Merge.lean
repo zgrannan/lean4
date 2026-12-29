@@ -113,8 +113,12 @@ instance : Std.TransCmp Name.quickCmp := by
 theorem Name.quickLt_irrefl (n : Name) : n.quickLt n = false := by
   simp [Name.quickLt, Std.ReflCmp.compare_self]
 
+private theorem Name.quickLt_iff {a b : Name} : a.quickLt b ↔ a.quickCmp b = .lt := by
+  unfold Name.quickLt
+  cases a.quickCmp b <;> simp
+
 theorem Name.quickLt_trans {a b c : Name} (h₁ : a.quickLt b) (h₂ : b.quickLt c) : a.quickLt c := by
-  simp only [Name.quickLt, beq_iff_eq] at *
+  simp only [Name.quickLt_iff] at *
   exact Std.TransCmp.lt_trans h₁ h₂
 
 theorem Name.quickCmp_swap {n n' : Name} : n.quickCmp n' = (n'.quickCmp n).swap :=
@@ -122,7 +126,7 @@ theorem Name.quickCmp_swap {n n' : Name} : n.quickCmp n' = (n'.quickCmp n).swap 
 
 theorem Name.eq_of_not_quickLt {n n' : Name} (h₁ : n.quickLt n' = false)
     (h₂ : n'.quickLt n = false) : n = n' := by
-  simp only [Name.quickLt, Name.quickCmp_swap (n := n'), beq_eq_false_iff_ne] at h₁ h₂
+  simp only [Name.quickLt, Name.quickCmp_swap (n := n')] at h₁ h₂
   have : n.quickCmp n' = .eq := by cases h : n.quickCmp n' <;> simp_all
   simp only [Name.quickCmp] at this
   split at this
