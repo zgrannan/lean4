@@ -39,6 +39,11 @@ Author: Leonardo de Moura
 #include "library/print.h"
 #include "initialize/init.h"
 #include "library/ir_interpreter.h"
+#ifdef __linux__
+#include <cstring>
+#include "runtime/init_module.h"
+#include "util/shared_build.h"
+#endif
 #ifdef _MSC_VER
 #include <io.h>
 #define STDOUT_FILENO 1
@@ -282,6 +287,26 @@ static void report_task_get_blocked_time(std::chrono::nanoseconds d) {
     }
 }
 
+static int run_compiler(int argc, char ** argv, second_duration init_time);
+
+#ifdef __linux__
+extern "C" object * lean_preload_imports();
+extern "C" object * lean_reused_imports_with_plugins();
+
+static int compile_worker(int argc, char ** argv) {
+    auto start = std::chrono::steady_clock::now();
+    start_runtime_threads();
+    int rc = run_compiler(argc, argv, std::chrono::steady_clock::now() - start);
+    option_ref<object_ref> reuse(lean_reused_imports_with_plugins());
+    if (reuse)
+        shared_build::reused(unbox(reuse.get_val().raw()));
+    // The worker exits without unwinding the parent's initializer.
+    lean::finalize();
+    lean_finalize_for_exit_with_code(rc);
+    return rc;
+}
+#endif
+
 extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
 #ifdef LEAN_EMSCRIPTEN
     // When running in command-line mode under Node.js, we make system directories available in the virtual filesystem.
@@ -307,11 +332,34 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     // properly formats Unicode characters on the Windows console
     // see https://github.com/leanprover/lean4/issues/4291
     SetConsoleOutputCP(CP_UTF8);
+#elif defined(__linux__)
+    if (argc > 1 && std::strcmp(argv[1], "--shared-worker") == 0) {
+        argv[1] = argv[0];
+        return shared_build::client(argc - 1, argv + 1);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--shared-build") == 0) {
+        if (argc == 2) {
+            std::cerr << "usage: lean --shared-build lake ...\n";
+            return EXIT_FAILURE;
+        }
+        // Keep IO.initializing true until the child has processed its plugin options.
+        defer_runtime_threads();
+        lean::initializer init;
+        try {
+            consume_io_result(lean_preload_imports());
+        } catch (lean::throwable & ex) {
+            std::cerr << "error: " << ex.what() << std::endl;
+            return EXIT_FAILURE;
+        }
+        return shared_build::serve(argc - 2, argv + 2, compile_worker);
+    }
 #endif
     auto init_start = std::chrono::steady_clock::now();
     lean::initializer init;
-    second_duration init_time = std::chrono::steady_clock::now() - init_start;
+    return run_compiler(argc, argv, std::chrono::steady_clock::now() - init_start);
+}
 
+static int run_compiler(int argc, char ** argv, second_duration init_time) {
     try {
         // Remark: This currently runs under `IO.initializing = true`.
         init_search_path();

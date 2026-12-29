@@ -137,6 +137,8 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "  -V, --short-version    display short version number"
   out.putStrLn    "  -g, --githash          display the git commit hash number used to build this binary"
   out.putStrLn    "      --run <file>       call the 'main' definition in the given file with the remaining arguments"
+  if Platform.isLinux then
+    out.putStrLn  "      --shared-build lake ...  share compiler startup across Lake module jobs (first argument only)"
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
   out.putStrLn    "  -c, --c=fname          name of the C output file"

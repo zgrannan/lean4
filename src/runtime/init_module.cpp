@@ -17,6 +17,17 @@ Author: Leonardo de Moura
 #include "runtime/cadical.h"
 
 namespace lean {
+static bool g_defer_threads = false;
+
+void defer_runtime_threads() {
+    g_defer_threads = true;
+}
+
+void start_runtime_threads() {
+    initialize_thread();
+    initialize_libuv();
+}
+
 // idempotent as it may be called both by the generated `main` and, via `lean_initialize`,
 // by generated module initializers
 static bool g_initialized = false;
@@ -28,11 +39,11 @@ extern "C" LEAN_EXPORT void lean_initialize_runtime_module() {
     initialize_debug();
     initialize_object();
     initialize_io();
-    initialize_thread();
     initialize_mutex();
     initialize_process();
     initialize_stack_overflow();
-    initialize_libuv();
+    if (!g_defer_threads)
+        start_runtime_threads();
     initialize_cadical();
 }
 void initialize_runtime_module() {

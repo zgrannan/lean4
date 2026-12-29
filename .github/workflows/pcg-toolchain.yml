@@ -190,6 +190,7 @@ jobs:
           lake --version
           printf 'def x : Nat := 1\n#eval x + 1\ntheorem t : x = 1 := rfl\n' > /tmp/smoke.lean
           lean /tmp/smoke.lean
+          timeout 180s tests/lake/tests/sharedBuild/test.sh
           # no flag may name a library of this machine
           if leanc --print-ldflags | tr ' ' '\n' | grep '^/usr/'; then exit 1; fi
           mkdir /tmp/hello && cd /tmp/hello

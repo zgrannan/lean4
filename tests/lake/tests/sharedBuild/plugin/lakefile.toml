@@ -1,0 +1,4 @@
+name = "lint"
+
+[[lean_lib]]
+name = "CheckVariables"
