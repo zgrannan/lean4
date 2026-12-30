@@ -1,15 +1,50 @@
-# The `pcg-optimized-4.36-rc1` branch
+# The `pcg-optimized` branch
 
-This branch is Lean v4.36.0-rc1 plus the 24 commits from `pcg-optimized` at
-`57e46a766d502ca15b86ed2457d6701b33d051e2`. The import changes use 4.36's
-`SearchPath.findRootWithExt`. The interpreter retains 4.36's frame sizing,
+On Linux, run `lean --shared-build lake build …` to preload standard library imports
+once per build. Each module gets a separate worker that loads project imports and
+plugins. The final summary counts workers that reused imports, including those
+with plugins. Plain `lake build` leaves sharing off.
+
+## Linux builds
+
+The `PCG toolchain` workflow builds with GCC for x86_64 and aarch64 (ARMv8.2-A).
+On pushes to this branch or a dispatch with `pgo=auto`, it uses the recorded GCC
+and LLVM BOLT profiles when available. It runs the `elab`, `elab_fail`, `compile`
+and `docparse` tests before publishing `pcg-lean-linux_<arch>`. The installed
+`leanc` uses the system C compiler. With `LEAN_STANDALONE=ON`, the toolchain
+includes the static libraries `leanc` links (`libuv.a`, `libssl.a` and `libcrypto.a`).
+
+## Refresh the profiles
+
+Make compiler changes in `src/`. Never edit `stage0/` by hand. Both GCC builds
+use `$GITHUB_WORKSPACE/build` because GCC records absolute object paths.
+For local GCC profiling, see `script/pcg_pgo.sh`.
+
+For each round, run `PCG toolchain` with `pgo=auto` and the instrumentation mode
+for the **same Lean commit**. After both builds succeed, pin that full SHA in
+`formalization/pcg-lean-rev` in `pcg-docs` and set `formalization/lean-toolchain`
+to `pcg-lean-` followed by its first 12 hex digits. On that PCG branch, dispatch
+`Lean PGO profile` with the same SHA as `instrumented_rev`. It prepares the
+modules in `formalization/scripts/pgo-train-modules.txt` with the ordinary build
+and trains shared workers with the CI linter plugin.
+
+1. **GCC** — Use `pgo=instrument`. From both `pgo-profile_<arch>` artifacts,
+   commit `script/pgo/profile-<arch>.tar.xz` and record the instrumented SHA in
+   `script/pgo/profile-rev`. Remove any old BOLT profiles in that commit.
+   Otherwise, `pgo=auto` applies them to the new GCC build.
+2. **BOLT** — Repeat the process on the commit containing the new GCC profiles,
+   using `pgo=bolt-instrument`. BOLT instruments the functions GCC marks hot in
+   `libleanshared.so`. Commit both `script/pgo/bolt-<arch>.fdata.xz` files from
+   the new artifacts. Leave `script/pgo/profile-rev` unchanged.
+
+Build the final commit with `pgo=auto` and update both PCG pins to that build.
+
+## Changes in `pcg-optimized-4.36-rc1`
+
+That branch combined Lean v4.36.0-rc1 with the 24 commits from `pcg-optimized` at
+`57e46a766d502ca15b86ed2457d6701b33d051e2`. The import changes used 4.36's
+`SearchPath.findRootWithExt`. The interpreter retained 4.36's frame sizing,
 return-type handling, and diagnostics for unreachable IR bodies.
-
-The workflow runs the `elab`, `elab_fail`, `compile`, and `docparse` test piles before publishing
-an ordinary toolchain. The PGO profiles remain those recorded for the 4.35-based toolchain;
-GCC ignores profiles that do not match a function's current source.
-
-## Changes
 
 | Commit | Effect |
 | --- | --- |
@@ -49,37 +84,3 @@ The toolchain that the workflow builds (GCC 13, aarch64) executes 4-6% fewer ins
 profile than without it, and uses 8-10% less user CPU time (minimum of five runs):
 `PCG.Owned.OwnedState` 2.14 s to 1.93 s, `Core.Dsl.DefCoe` 3.22 s to 2.95 s,
 `Core.Doc.Interp.Resolve` 1.33 s to 1.20 s. The local PGO build above (GCC 15) saves 13-17%.
-
-## Builds
-
-The `PCG toolchain` workflow (`.github/workflows/pcg-toolchain.yml`) builds the toolchain with GCC for
-aarch64 (`-march=armv8.2-a`) and x86_64 Linux on every push to this branch and publishes it as the
-artifact `pcg-lean-linux_<arch>`. It builds with `LEAN_STANDALONE=ON` and the linker flags of the official
-Linux builds, and bundles the static libraries (`libgmp.a`, `libssl.a`, `libcrypto.a`, `libuv.a`) in
-`lib/lean`, so that `leanc` links executables on machines without development packages; a smoke test
-links and runs an executable.
-
-The compiler is built with profile-guided optimization (`-fprofile-use`) from
-`script/pgo/profile-<arch>.tar.xz`. The profile names every object file by its absolute path, which
-is why the instrumented and the final build both run in `$GITHUB_WORKSPACE/build`. To record a new
-profile after changing the sources in `src/`:
-
-1. Dispatch `PCG toolchain` with `pgo: instrument`; it publishes the instrumented compiler as
-   `pcg-lean-pgo-instrumented_<arch>`.
-2. Dispatch the `Lean PGO profile` workflow of `pcg-docs` (private, which is why the training does not
-   run here) with that commit. It runs the instrumented compiler over the modules in
-   `formalization/scripts/pgo-train-modules.txt` on a runner of each architecture and publishes
-   `pgo-profile_<arch>`.
-3. Commit the two files as `script/pgo/profile-<arch>.tar.xz` and the instrumented commit as
-   `script/pgo/profile-rev`.
-
-A profile that does not match the sources of a function is ignored for that function, so a stale
-profile only loses speed; the workflow warns when `src/` changed since `profile-rev`.
-`script/pcg_pgo.sh` builds the same way on one machine.
-
-## Caveats
-
-- The aarch64 build requires a CPU with the ARMv8.2 extensions.
-- Built with GCC rather than the clang used for releases; the profile is only valid for the
-  sources and flags it was recorded with.
-- `leanc` compiles with the system C compiler (`cc`), because the toolchain does not bundle clang.
