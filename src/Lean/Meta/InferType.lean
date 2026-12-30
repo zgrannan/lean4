@@ -162,20 +162,17 @@ def inferProjType (structName : Name) (idx : Nat) (e : Expr): MetaM Expr := do
     unless structVal.hasProjections do
       failed ()
     let structTypeArgs := structType.getAppArgs
-    let mut ctorType ← inferAppType (mkConst ctorVal.name structLvls) structTypeArgs[*...<structVal.numParams]
-    for i in *...idx do
-      ctorType ← whnf ctorType
-      match ctorType with
-      | .forallE _ _ body _ =>
-        if body.hasLooseBVars then
-          ctorType := body.instantiate1 <| mkProj structName i e
-        else
-          ctorType := body
-      | _ => failed ()
-    ctorType ← whnf ctorType
-    match ctorType with
-    | .forallE _ d _ _ => return d.consumeTypeAnnotations
-    | _                => failed ()
+    let numParams := structVal.numParams
+    unless structTypeArgs.size >= numParams && ctorVal.levelParams.length == structLvls.length do
+      failed ()
+    -- The kernel requires a syntactic `forallE` for each constructor parameter and field.
+    let .forallE _ d _ _ := ctorVal.type.getForallBodyMaxDepth (numParams + idx) | failed ()
+    let d := d.instantiateLevelParams ctorVal.levelParams structLvls
+    if !d.hasLooseBVars then return d.consumeTypeAnnotations
+    let mut args := structTypeArgs.extract 0 numParams
+    for i in [:idx] do
+      args := args.push (mkProj structName i e)
+    return (d.instantiateBetaRevRange 0 args.size args).consumeTypeAnnotations
 
 def throwTypeExpected {α} (type : Expr) : MetaM α :=
   throwError "type expected{indentExpr type}"
@@ -697,8 +694,8 @@ to `.instances` transparency. This also keeps eta reduction from changing the ou
 `tryResolve` eta-reduces answers, so `fun i : α => inst i` becomes `inst`, whose inferred type can
 have another binder type.
 
-`defEq` is the definitional equality test to use, for example `Meta.isExprDefEqAux` inside
-`isDefEq`.
+`defEq` is the definitional equality test to use: `Meta.isExprDefEqAux` inside `isDefEq`,
+`isDefEq` elsewhere (see `isInstanceTypeDefEq`).
 -/
 @[specialize] def isInstanceTypeDefEqWith (defEq : Expr → Expr → MetaM Bool)
     (expectedType vType : Expr) : MetaM Bool := do
@@ -715,5 +712,9 @@ have another binder type.
     -- At least `.default`, as `inferType` would use, because the ambient transparency can be lower.
     let vBody ← withInferTypeConfig <| instantiateForall vType xs
     withExactInstancesConfig <| defEq body vBody
+
+/-- `isInstanceTypeDefEqWith` for callers outside of `isDefEq`. -/
+def isInstanceTypeDefEq (expectedType vType : Expr) : MetaM Bool :=
+  isInstanceTypeDefEqWith (fun a b => isDefEq a b) expectedType vType
 
 end Lean.Meta

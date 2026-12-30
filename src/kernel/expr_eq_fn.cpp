@@ -148,9 +148,12 @@ class expr_eq_fn {
             return false;
         return m_visited.check_and_insert(a.raw(), b.raw());
     }
-    bool apply(expr const & a, expr const & b, bool root = false) {
+    bool apply(expr const & a, expr const & b) {
         if (is_eqp(a, b))          return true;
         if (hash(a) != hash(b))    return false;
+        return apply_core(a, b, false);
+    }
+    bool apply_core(expr const & a, expr const & b, bool root) {
         if (a.kind() != b.kind())  return false;
         switch (a.kind()) {
         case expr_kind::BVar: return bvar_idx(a) == bvar_idx(b);
@@ -223,28 +226,35 @@ public:
     ~expr_eq_fn() {
         if (m_counter > 0) add_heartbeats(m_counter);
     }
-    bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }
+    // Keep the pair table out of the stack frame for trivial comparisons.
+    __attribute__((noinline))
+    static bool compare_root(expr const & a, expr const & b) {
+        return expr_eq_fn().apply_core(a, b, true);
+    }
 };
 
 bool is_equal(expr const & a, expr const & b, bool compare_binders) {
-    return compare_binders ? expr_eq_fn<true>()(a, b) : expr_eq_fn<false>()(a, b);;
+    if (is_eqp(a, b))          return true;
+    if (hash(a) != hash(b))    return false;
+    return compare_binders ? expr_eq_fn<true>::compare_root(a, b) : expr_eq_fn<false>::compare_root(a, b);
 }
 
-extern "C" LEAN_EXPORT uint8 lean_expr_eqv(b_obj_arg a, b_obj_arg b) {
-    return expr_eq_fn<false>()(TO_REF(expr, a), TO_REF(expr, b));
+extern "C" LEAN_EXPORT uint8 lean_expr_eqv(b_obj_arg a_, b_obj_arg b_) {
+    expr const & a = TO_REF(expr, a_);
+    expr const & b = TO_REF(expr, b_);
+    if (is_eqp(a, b))          return true;
+    if (hash(a) != hash(b))    return false;
+    return expr_eq_fn<false>::compare_root(a, b);
 }
 
-extern "C" LEAN_EXPORT uint8 lean_expr_equal(b_obj_arg a, b_obj_arg b) {
-    return expr_eq_fn<true>()(TO_REF(expr, a), TO_REF(expr, b));
+extern "C" LEAN_EXPORT uint8 lean_expr_equal(b_obj_arg a_, b_obj_arg b_) {
+    expr const & a = TO_REF(expr, a_);
+    expr const & b = TO_REF(expr, b_);
+    if (is_eqp(a, b))          return true;
+    if (hash(a) != hash(b))    return false;
+    return expr_eq_fn<true>::compare_root(a, b);
 }
 
-// Constructor indices of Lean.LBool.
-enum class budgeted_eq_result : uint8 { False, True, Exhausted };
-
-/**
-   Budgeted equality breaks referential transparency: pointer sharing can determine whether a
-   comparison finishes within the budget. Exhaustion must be handled as an inconclusive result.
-*/
 template<bool CompareBinderInfo>
 class budgeted_expr_eq_fn {
     ptr_pair_set m_cache;
@@ -426,8 +436,12 @@ public:
     }
 };
 
+budgeted_eq_result is_equal_budgeted(expr const & a, expr const & b, size_t budget) {
+    return budgeted_expr_eq_fn<false>(budget)(a, b);
+}
+
 extern "C" LEAN_EXPORT uint8 lean_expr_eqv_budgeted(b_obj_arg a, b_obj_arg b, size_t budget) {
-    return static_cast<uint8>(budgeted_expr_eq_fn<false>(budget)(TO_REF(expr, a), TO_REF(expr, b)));
+    return static_cast<uint8>(is_equal_budgeted(TO_REF(expr, a), TO_REF(expr, b), budget));
 }
 
 extern "C" LEAN_EXPORT uint8 lean_expr_equal_budgeted(b_obj_arg a, b_obj_arg b, size_t budget) {

@@ -129,7 +129,7 @@ private def tryTheoremCore (lhs : Expr) (xs : Array Expr) (bis : Array BinderInf
           trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, has unassigned metavariables after unification"
           return none
         pure <| some proof
-      let rhs := (← instantiateMVars type).appArg!
+      let rhs ← instantiateMVars type.appArg!
       /-
       We used to use `e == rhs` in the following test.
       However, it include unnecessary proof steps when `e` and `rhs`
@@ -233,16 +233,18 @@ def tryMatchEqTheorem? (info : MatcherInfo) (e : Expr) (thm : SimpTheorem) : Sim
     tryTheoremCore lhs xs bis val type e thm (eNumArgs - info.arity)
 
 /--
-Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
+`rewrite?`, but skips the first `start` candidates in the order in which `rewrite?` tries them, and
+also returns the index of the candidate that produced the result, and its origin.
 -/
-def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool) : SimpM (Option Result) := do
+def rewriteFrom? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String)
+    (rflOnly : Bool) (start : Nat) : SimpM (Option (Result × Nat × Origin)) := do
   if (← getConfig).index then
     rewriteUsingIndex?
   else
     rewriteNoIndex?
 where
   /-- For `(← getConfig).index := true`, use discrimination tree structure when collecting `simp` theorem candidates. -/
-  rewriteUsingIndex? : SimpM (Option Result) := do
+  rewriteUsingIndex? : SimpM (Option (Result × Nat × Origin)) := do
     let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
@@ -250,7 +252,9 @@ where
     else
       let candidates := candidates.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority
       let useBackward := backward.defeqAttrib.useBackward.get (← getOptions)
-      for (thm, numExtraArgs) in candidates do
+      for h : i in *...candidates.size do
+        if i < start then continue
+        let (thm, numExtraArgs) := candidates[i]
         checkSystem "simp"
         if inErasedSet thm then continue
         if rflOnly then
@@ -267,14 +271,14 @@ where
           if rflOnly && !thm.rfl && thm.backwardRfl then
             trace[Meta.Tactic.simp.backwardDefEq]
               "used `[backward_defeq]` theorem {← ppOrigin thm.origin} to rewrite{indentExpr e}"
-          return some result
+          return some (result, i, thm.origin)
       return none
 
   /--
   For `(← getConfig).index := false`, Lean 3 style `simp` theorem retrieval.
   Only the root symbol is taken into account. Most of the structure of the discrimination tree is ignored.
   -/
-  rewriteNoIndex? : SimpM (Option Result) := do
+  rewriteNoIndex? : SimpM (Option (Result × Nat × Origin)) := do
     let (candidates, numArgs) ← withSimpIndexConfig <| s.getMatchLiberal e
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
@@ -282,7 +286,9 @@ where
     else
       let candidates := candidates.insertionSort fun e₁ e₂ => e₁.priority > e₂.priority
       let useBackward := backward.defeqAttrib.useBackward.get (← getOptions)
-      for thm in candidates do
+      for h : i in *...candidates.size do
+        if i < start then continue
+        let thm := candidates[i]
         checkSystem "simp"
         unless inErasedSet thm || (rflOnly && !(thm.rfl || (useBackward && thm.backwardRfl))) do
           let result? ← withNewMCtxDepth do
@@ -299,7 +305,7 @@ where
               trace[Meta.Tactic.simp.backwardDefEq]
                 "used `[backward_defeq]` theorem {← ppOrigin thm.origin} to rewrite{indentExpr e}"
             diagnoseWhenNoIndex thm
-            return some result
+            return some (result, i, thm.origin)
     return none
 
   diagnoseWhenNoIndex (thm : SimpTheorem) : SimpM Unit := do
@@ -386,7 +392,7 @@ def simpMatchDiscrs? (info : MatcherInfo) (e : Expr) : SimpM (Option Result) := 
       if argNew.expr != arg then modified := true
       r ← mkCongr r argNew
     else
-      let argNew ← dsimp arg
+      let argNew ← Guarded.dsimpArg arg infos i fun _ => (r.expr, args.extract i)
       if argNew != arg then modified := true
       r ← mkCongrFun r argNew
   unless modified do
@@ -396,68 +402,74 @@ def simpMatchDiscrs? (info : MatcherInfo) (e : Expr) : SimpM (Option Result) := 
     r ← mkCongrFun r arg
   return some r
 
-private structure MatchAltTreeKey where
-  matcherName : Name
-  deriving BEq, Hashable, TypeName
+private inductive MatchKey where
+  | value (v : Expr)
+  | ctor (name : Name)
+  /-- The head cannot reduce to a constructor or literal. This excludes all primitives
+  evaluated by `reduceNat?`, even when their definitions are hidden. -/
+  | neutral
+  | other
 
-private structure MatchAltTree where
-  tree : DiscrTree Nat
-  deriving TypeName
+private def getMatchKey (env : Environment) (lctx : LocalContext) (e : Expr) : MatchKey := Id.run do
+  let e := e.consumeMData
+  let f := e.getAppFn'
+  if let .fvar id := f then
+    return if lctx.find? id matches some (.cdecl ..) then .neutral else .other
+  if let .const name _ := f then
+    match env.find? name with
+    | some (.ctorInfo c) =>
+      let some (.inductInfo ind) := env.find? c.induct | return .other
+      -- Proof irrelevance can identify constructors at any universe instance that yields `Prop`.
+      if ind.hasEta || !(typeFormerTypeLevelQuick ind.type).any (·.isNeverZero) then return .other
+      return .ctor name
+    | some (.axiomInfo _) | some (.opaqueInfo _) =>
+      -- Imported definitions such as `Nat.gcd` can appear as axioms and still compute.
+      if getOriginalConstKind? env name matches some .axiom | some .opaque then return .neutral
+    | _ => pure ()
+  if let some v := getMatchValueKey? e then return .value v
+  return .other
+
+-- A different head symbol alone does not rule out unification. For example,
+-- `isDefEqOffset` can identify `0 + 1` with the literal `1` at reducible transparency.
+private def MatchKey.incompatible (pattern discr : MatchKey) : Bool :=
+  match pattern, discr with
+  | .value v, .value w => v != w
+  | .ctor c, .ctor d => c != d
+  | .ctor _, .neutral | .value _, .neutral => true
+  | _, _ => false
+
+-- Captured local definitions introduce `let`s which do not count as matcher arguments.
+private def skipMatcherParams (type : Expr) (n : Nat) : Expr :=
+  match type, n with
+  | .letE _ _ _ b _, n => skipMatcherParams b n
+  | .forallE _ _ b _, n+1 => skipMatcherParams b n
+  | _, _ => type
 
 /--
-Returns a discrimination tree that maps the patterns of each alternative of `matcherName` to the
-alternative's index. The patterns are read from the type of the matcher, so neither the splitter
-nor the equation theorems have to be generated.
-
-Only the constructor applications and values (e.g. literals) in the patterns are indexed. Other
-subterms, such as inaccessible terms like `.(p.1)`, can reduce once the matcher's parameters and
-the pattern variables are assigned. Constructor applications of types with eta are not indexed
-either, as structure eta can make them definitionally equal to a local variable.
--/
-private def getMatchAltTree (matcherName : Name) (info : MatcherInfo) : MetaM (DiscrTree Nat) :=
-  return (← realizeValue matcherName { matcherName : MatchAltTreeKey } (build matcherName info)).tree
-where
-  build (matcherName : Name) (info : MatcherInfo) : MetaM MatchAltTree := withReducible do
-    let env ← getEnv
-    let rigidPart (pattern : Expr) : MetaM Expr := transform pattern (pre := fun e => do
-      if e.isMVar || (← isMatchValue e) then
-        return .done e
-      match e.getAppFn.constName? >>= env.find? with
-      | some (.ctorInfo val) =>
-        if hasEta env val.induct then
-          return .done (DiscrTree.mkNoindexAnnotation e)
-        else
-          return .continue
-      | _ => return .done (DiscrTree.mkNoindexAnnotation e))
-    -- Metavariables, unlike free variables, are indexed as wildcards, as the matcher's parameters
-    -- must be.
-    let (xs, _, _) ← forallMetaTelescope (← getConstInfo matcherName).type
-    let mut tree := {}
-    for i in *...info.numAlts do
-      let (_, _, altResultType) ← forallMetaTelescope (← inferType xs[info.getFirstAltPos + i]!)
-      -- The alternative's patterns are the arguments of the motive in its result type.
-      let patterns ← altResultType.getAppArgs.mapM rigidPart
-      tree ← tree.insertN patterns i
-    return { tree }
-
-/--
-Rewrites the matcher application `e` using the first match equation of `matcherName` that applies.
-
-The equation theorem of an alternative applies the matcher to the alternative's patterns, and is
-tried by unifying the patterns with the discriminants of `e` (see `tryMatchEqTheorem?`). So only the
-equation theorems of the alternatives returned by `getMatchAltTree` for the discriminants are tried,
-and if there are none, the equation theorems are not generated.
+Try the first applicable equation. Each equation quantifies over all alternatives, so
+generating and trying them all is quadratic on a stuck `match`. Read the patterns from
+the matcher type to rule out impossible alternatives before generating their equations.
 -/
 def simpMatchCore (matcherName : Name) (e : Expr) : SimpM Step := do
   let some info ← getMatcherInfo? matcherName | return .continue
-  if e.getAppNumArgs < info.arity then
-    return .continue
-  let discrs := e.getAppArgs[info.getFirstDiscrPos...(info.getFirstDiscrPos + info.numDiscrs)]
-  let tree ← getMatchAltTree matcherName info
-  let altIdxs ← tree.getMatchN discrs.toArray
-  if altIdxs.isEmpty then
-    return .continue
-  for altIdx in altIdxs.qsort (· < ·) do
+  if e.getAppNumArgs < info.arity then return .continue
+  let args := e.getAppArgs
+  let env ← getEnv
+  let lctx ← getLCtx
+  -- Compute each key at most once, and only when a pattern inspects that discriminant.
+  let discrs := info.getDiscrRange.toArray.map fun i => Thunk.mk fun _ => getMatchKey env lctx args[i]!
+  let mut type := skipMatcherParams (← getConstVal matcherName).type info.getFirstAltPos
+  for altIdx in *...info.numAlts do
+    if let .forallE _ d b _ := type then
+      type := b
+      -- The type of an alternative is `∀ fields, motive patterns`.
+      let mut skip := false
+      for pat in d.getForallBody.getAppArgs, discr in discrs do
+        if pat.isBVar then continue
+        if (getMatchKey env lctx pat).incompatible discr.get then
+          skip := true
+          break
+      if skip then continue
     let matchEq ← Match.getEquationFor matcherName altIdx
     -- Try lemma
     match (← withReducible <| tryMatchEqTheorem? info e { origin := .decl matchEq, proof := mkConst matchEq, rfl := (← isRflTheorem matchEq), backwardRfl := (← isBackwardRflTheorem matchEq) }) with
@@ -474,9 +486,16 @@ def simpMatch : Simproc := fun e => do
     | return .continue
   let some info ← getMatcherInfo? declName
     | return .continue
-  if let some r ← simpMatchDiscrs? info e then
+  if let some r ← Guarded.withArgGuards e (·.map (·.expr)) (simpMatchDiscrs? info e) then
     return .visit r
   simpMatchCore declName e
+
+/--
+Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
+-/
+def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String)
+    (rflOnly : Bool) : SimpM (Option Result) :=
+  return (← rewriteFrom? e s erased tag rflOnly 0).map (·.1)
 
 def rewritePre (rflOnly := false) : Simproc := fun e => do
   for thms in (← getContext).simpTheorems do
@@ -490,17 +509,41 @@ def rewritePost (rflOnly := false) : Simproc := fun e => do
       return .visit r
   return .continue
 
-def drewritePre : DSimproc := fun e => do
+/--
+`drewrite` under `backward.dsimp.preventMistypedInstances`. It takes `State.resumeRewrite?` out at
+the start and continues after that position if there is one, and at the end writes the theorem of
+its result to `State.lastRewrite?`, or `none`. So when `Guarded.guardedStep` runs the step again
+after a refusal, the step continues with the next theorem. Nested calls cannot leak into these
+fields, because this function reads the first before and writes the second after them.
+-/
+private def drewriteResuming (tree : SimpTheorems → SimpTheoremTree) (tag : String) :
+    DSimproc := fun e => do
+  let resume? ← modifyGet fun s => (s.resumeRewrite?, { s with resumeRewrite? := none })
+  let thmsArray := (← getContext).simpTheorems
+  for h : j in *...thmsArray.size do
+    let start ← match resume? with
+      | some (j', i') => if j < j' then continue else pure (if j == j' then i' + 1 else 0)
+      | none => pure 0
+    let thms := thmsArray[j]
+    if let some (r, i, origin) ← rewriteFrom? e (tree thms) thms.erased tag (rflOnly := true) start then
+      modify fun s => { s with lastRewrite? := some (j, i, origin) }
+      return .visit r.expr
+  modify fun s => { s with lastRewrite? := none }
+  return .continue
+
+/-- Rewrites `e` with the first `rfl` theorem from `tree thms` that applies, for the theorem arrays
+`thms` of the context. -/
+private def drewrite (tree : SimpTheorems → SimpTheoremTree) (tag : String) : DSimproc := fun e => do
+  if (← getContext).preventMistypedInstances then
+    return ← drewriteResuming tree tag e
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true) then
+    if let some r ← rewrite? e (tree thms) thms.erased tag (rflOnly := true) then
       return .visit r.expr
   return .continue
 
-def drewritePost : DSimproc := fun e => do
-  for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true) then
-      return .visit r.expr
-  return .continue
+def drewritePre : DSimproc := drewrite (·.pre) "dpre"
+
+def drewritePost : DSimproc := drewrite (·.post) "dpost"
 
 def dpreDefault (s : SimprocsArray) : DSimproc :=
   drewritePre >>
@@ -593,15 +636,14 @@ It uses the `seval` theorems and simprocs.
 def seval (e : Expr) : SimpM Result := do
   let m ← mkSEvalMethods
   let ctx ← mkSEvalContext
-  let cacheSaved := (← get).cache
   let usedTheoremsSaved := (← get).usedTheorems
   try
     withReader (fun _ => m.toMethodsRef) do
     withTheReader Simp.Context (fun _ => ctx) do
-    modify fun s => { s with cache := {}, usedTheorems := {} }
-    simp e
+    modify fun s => { s with usedTheorems := {} }
+    withFreshCache <| simp e
   finally
-    modify fun s => { s with cache := cacheSaved, usedTheorems := usedTheoremsSaved }
+    modify fun s => { s with usedTheorems := usedTheoremsSaved }
 
 /--
 Try to unfold ground term in the ground/symbolic evaluator.

@@ -14,7 +14,6 @@ public import Lean.Data.NameTrie
 public import Lean.Setup
 public import Lean.LocalContext
 public import Lean.Util.Path
-public import Lean.Util.FindExpr
 public import Lean.Util.Profile
 public import Lean.Util.InstantiateLevelParams
 public import Lean.Util.FoldConsts
@@ -157,8 +156,10 @@ structure EnvironmentHeader where
   isModule     : Bool         := false
   /-- Direct imports -/
   imports      : Array Import := #[]
-  /-- Compacted regions for all imported modules. Objects in compacted memory regions do no require any memory management. -/
+  /-- Compacted regions for all imported modules. Objects in these regions are not reference counted. -/
   regions      : Array CompactedRegion := #[]
+  /-- Whether the imported regions are guaranteed to stay mapped until process exit. -/
+  importsPermanent : Bool := false
   /--
   Direct and transitive imports. Modules are given with their effective import modifiers, not their
   original ones. Each module is listed at most once. The index of a module in the array equals the
@@ -768,6 +769,16 @@ def header (env : Environment) : EnvironmentHeader :=
   -- can be assumed to be in sync with `env.checked`; see `setMainModule`, the only modifier of the header
   env.base.private.header
 
+set_option compiler.exportBorrowAnnotation true in
+@[export lean_environment_imports_permanent]
+private def importsPermanent (env : @& Environment) : Bool :=
+  env.header.importsPermanent
+
+set_option compiler.exportBorrowAnnotation true in
+@[export lean_environment_imported_modules]
+private def importedModules (env : @& Environment) : Array EffectiveImport :=
+  env.header.modules
+
 def imports (env : Environment) : Array Import :=
   env.header.imports
 
@@ -995,6 +1006,15 @@ private def findTaskCore (env : Environment) (n : Name) (skipRealize := false) :
     -- see `findAsyncCore?`
     .pure <| .ofConstantInfo <$> (env.base.get env |>.constants.map₂.find? n)
 
+/-- Like `findAsync?`, but avoid allocating tasks for the type and body of an imported constant. -/
+@[inline] def withAsyncConst (env : @& Environment) (n : @& Name)
+    (onImported : ConstantInfo → α) (onLocal : Option AsyncConstantInfo → α)
+    (skipRealize := false) : α :=
+  if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
+    onImported c
+  else
+    onLocal (env.findAsyncCore? n (skipRealize := skipRealize))
+
 /--
 Looks up the given declaration name in the environment, avoiding forcing any in-progress elaboration
 tasks unless necessary. This can usually be done efficiently because `addConstAsync` ensures that
@@ -1009,14 +1029,13 @@ negative lookups are as fast as positive ones.
 
 Use `findTask` instead if any blocking should be avoided.
 -/
-def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
-  -- Avoid going through `AsyncConstantInfo` for `base` access
-  if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
-    return .ofConstantInfo c
-  findAsyncCore? (skipRealize := skipRealize) env n
+def findAsync? (env : @& Environment) (n : @& Name) (skipRealize := false) :
+    Option AsyncConstantInfo :=
+  env.withAsyncConst n (fun c => some (.ofConstantInfo c)) id skipRealize
 
 /-- Like `findAsync?` but returns a task instead of resorting to blocking. -/
-def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Option AsyncConstantInfo) := Id.run do
+def findTask (env : @& Environment) (n : @& Name) (skipRealize := false) :
+    Task (Option AsyncConstantInfo) := Id.run do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
     return .pure <| some <| .ofConstantInfo c
@@ -1026,17 +1045,14 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
 Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
 through the result.
 -/
-def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
-  -- Avoid going through `AsyncConstantInfo` for `base` access
-  if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
-    return c.toConstantVal
-  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
+def findConstVal? (env : @& Environment) (n : @& Name) (skipRealize := false) :
+    Option ConstantVal :=
+  env.withAsyncConst n (fun c => some c.toConstantVal) (fun c? => c?.map (·.toConstantVal)) skipRealize
 
 /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
-def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
-  if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
-    return c
-  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
+def find? (env : @& Environment) (n : @& Name) (skipRealize := false) :
+    Option ConstantInfo :=
+  env.withAsyncConst n some (fun c? => c?.map (·.toConstantInfo)) skipRealize
 
 /-- Checks if, in the public scope (`Environment.isExporting`), the given name refers to a
 definition with a visible body, i.e. `ConstantInfo.hasValue`. Recall that outside the module
@@ -1356,8 +1372,9 @@ NOTE: Unlike `findAsync`, this function defaults `skipRealize` to `true` to avoi
 blocking on realizations, which should always be brought into scope by running `realizeConst`, which
 does its own, optimized existence check.
 -/
-def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
-  env.findAsync? (skipRealize := skipRealize) n |>.isSome
+def contains (env : @& Environment) (n : @& Name) (skipRealize := true) : Bool :=
+  -- Inlining avoids constructing the tasks in `AsyncConstantInfo` on imported hits.
+  (inline <| env.findAsync? (skipRealize := skipRealize) n).isSome
 
 /--
 Checks whether the given declaration is known on the current branch, in which case `findAsync?` will
@@ -1776,7 +1793,7 @@ different environment branches are reconciled.
 
 -- `unsafe` fails to infer `Nonempty` here
 private unsafe def getStateUnsafe {σ : Type} [Inhabited σ] (ext : EnvExtension σ)
-    (env : Environment) (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
+    (env : @& Environment) (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
     (genRecorded := false) : σ := Id.run do
   if env.isRecordingDeps && (if ext.isGenTracked then !genRecorded else !ext.logWrites) then
     return panicUnrecordedRead ext
@@ -1844,7 +1861,7 @@ computation (`Lean.recordExtGenAccess`), which reading a generation-tracked exte
 `Environment.isRecordingDeps` is set requires.
 -/
 @[implemented_by getStateUnsafe]
-opaque getState {σ : Type} [Inhabited σ] (ext : EnvExtension σ) (env : Environment)
+opaque getState {σ : Type} [Inhabited σ] (ext : EnvExtension σ) (env : @& Environment)
   (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous) (genRecorded := false) : σ
 
 /--
@@ -2032,6 +2049,9 @@ instance {α β σ} [Inhabited σ] : Inhabited (PersistentEnvExtension α β σ)
 
 namespace PersistentEnvExtension
 
+-- Inline the projection and lookup together so the successful bounds check can borrow
+-- the extension state even though the panic fallback returns an owned value.
+set_option compiler.small 2 in
 /--
 Returns the data saved by `ext.exportEntriesFn` when `m` was elaborated. See docs on the function for
 details. When using the module system, `level` can be used to select the level of data to retrieve,
@@ -2065,9 +2085,9 @@ def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExte
 Get the current state of the given extension in the given environment. For `genRecorded`, see
 `EnvExtension.getState`.
 -/
-def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
-    (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
-    (genRecorded := false) : σ :=
+@[inline] def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
+    (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode)
+    (asyncDecl : Name := .anonymous) (genRecorded := false) : σ :=
   (ext.toEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl)
     (genRecorded := genRecorded) env).state
 
@@ -2133,9 +2153,15 @@ structure PersistentEnvExtensionDescr (α β σ : Type) extends PersistentEnvExt
   exportEntriesFn : σ → Array α := useDefaultIfOtherFieldGiven (fun _ => #[]) exportEntriesFnEx
   exportEntriesFnEx := fun _ s => .uniform (exportEntriesFn s)
 
+-- `[Inhabited σ]` makes `registerPersistentEnvExtensionUnsafe` template-like, so the compiler
+-- skips specialization inside its body. Keeping the scan in this monomorphic helper lets the
+-- compiler specialize `Array.any` to the name comparison and avoid per-iteration allocations.
+private def checkPersistentEnvExtensionName (name : Name) : IO Unit := do
+  if (← persistentEnvExtensionsRef.get).any (·.name == name) then
+    throw <| IO.userError s!"invalid environment extension, '{name}' has already been used"
+
 unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ) := do
-  let pExts ← persistentEnvExtensionsRef.get
-  if pExts.any (fun ext => ext.name == descr.name) then throw (IO.userError s!"invalid environment extension, '{descr.name}' has already been used")
+  checkPersistentEnvExtensionName descr.name
   let replay? := descr.replay?.map fun replay =>
     fun oldState newState newConsts s => { s with state := replay oldState.state newState.state newConsts s.state }
   let ext ← registerEnvExtension (asyncMode := descr.asyncMode) (replay? := replay?)
@@ -2207,8 +2233,9 @@ def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedReg
   unsafe CompactedRegion.read fname #[]
 
 /--
-  Free compacted regions of imports. No live references to imported objects may exist at the time of invocation; in
-  particular, `env` should be the last reference to any `Environment` derived from these imports. -/
+  Free compacted regions of imports. Requires `env.header.importsPermanent = false`.
+  No live references to imported objects may remain. In particular, `env` should be the last
+  reference to any `Environment` derived from these imports. -/
 @[noinline, export lean_environment_free_regions]
 unsafe def Environment.freeRegions (env : Environment) : IO Unit :=
   /-
@@ -2573,24 +2600,14 @@ private def readIRPartsOfMod (mod : Name) (full := true)
   let ir ← unsafe CompactedRegion.read (α := ModuleData) ⟨stem ++ ".ir"⟩ #[irSig.2]
   return #[irSig, ir]
 
-private inductive ImportMode where
-  | ordinary
-  | preload
-  | worker (cache : ImportState)
-
 private structure ImportPlan where
   level : OLeanLevel
   irSig : Bool
   codegen : Bool
-  mode : ImportMode := .ordinary
-
-private def ImportPlan.deferredParts (plan : ImportPlan) : Bool :=
-  match plan.mode with
-  | .ordinary => false
-  | .preload | .worker _ => true
+  cache? : Option ImportState := none
 
 private def ImportPlan.lookup? (plan : ImportPlan) (mod : Name) : ImportStateM (Option ImportedModule) := do
-  let .worker cache := plan.mode | return none
+  let some cache := plan.cache? | return none
   let some entry := cache.moduleNameMap[mod]? | return none
   let pkg := mod.getRoot.toString (escape := false)
   unless cache.rootDirs[pkg]? == some (← findRootDirCached mod) do
@@ -2703,10 +2720,11 @@ where
         let needsFullIR := needsIRTrans || importAll
         let needsIR := needsFullIR || ((loadIRSig || loadCodegenIR) && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
-        let upgrade := importAll && !mod.importAll && plan.deferredParts
-        let parts ← if needsData && (mod.parts.isEmpty || upgrade) then
+        let parts ←
+          if needsData && (mod.parts.isEmpty || (importAll && !mod.importAll)) then
             loadData i importAll mod.parts
-          else pure mod.parts
+          else
+            pure mod.parts
         let irParts ←
           if needsIR && (mod.irParts.isEmpty || needsFullIR && mod.irParts.size < 2) then
             loadIR i needsFullIR mod.irParts
@@ -2744,8 +2762,7 @@ where
           if !importAll then return #[main]
           if entry.importAll then return entry.parts
           return ← readModuleDataPartsOfMod i.module .private entry.parts
-      let level := if plan.deferredParts && !importAll then globalLevel else .private
-      readModuleDataPartsOfMod i.module level loaded
+      readModuleDataPartsOfMod i.module (if importAll then .private else globalLevel) loaded
   -- .ir.sig + .ir (optional)
   loadIR i (full : Bool) (loaded : Array (ModuleData × CompactedRegion) := #[]) := do
     if let some arts := arts.find? i.module then
@@ -2972,8 +2989,9 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     extGens         := ← EnvExtension.ensureGensArraySize #[]
     header     := {
       trustLevel, imports, moduleData, isModule
-      modules      := modules.map (·.toEffectiveImport)
-      regions      := modules.flatMap (·.parts.map (·.2)) ++ modules.flatMap (·.irParts.map (·.2))
+      modules          := modules.map (·.toEffectiveImport)
+      regions          := modules.flatMap (·.parts.map (·.2)) ++ modules.flatMap (·.irParts.map (·.2))
+      importsPermanent := leakEnv
     }
   }
   let publicBase := { privateBase with constants := { map₁ := publicImported }, header.regions := #[] }
@@ -3007,7 +3025,7 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
        `markPersistent` multiple times like this.
 
        Safety: There are no concurrent accesses to `env` at this point. -/
-    env ← unsafe Runtime.markPersistent env
+    env ← unsafe Runtime.markPersistentUnshared env
   if loadExts then
     env ← finalizePersistentExtensions env moduleData opts
     if leakEnv then
@@ -3016,7 +3034,7 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
 
         Safety: There are no concurrent accesses to `env` at this point, assuming
         extensions' `addImportFn`s did not spawn any unbound tasks. -/
-      env ← unsafe Runtime.markPersistent env
+      env ← unsafe Runtime.markPersistentUnshared env
   return { env with importRealizationCtx? := some {
     -- safety: `RealizationContext` is private
     env := unsafe unsafeCast env
@@ -3039,13 +3057,13 @@ private builtin_initialize preloadedImports : IO.Ref (Option PreloadedImports) �
 private def preloadImports (reportReuse : Bool → BaseIO Unit) : IO Unit := do
   -- A worker resolves the project's LEAN_PATH only after the fork.
   searchPathRef.set (← getBuiltinSearchPath (← getBuildDir))
-  let plan : ImportPlan := { level := .exported, irSig := false, codegen := true, mode := .preload }
+  let plan : ImportPlan := { level := .exported, irSig := false, codegen := true }
   let (_, s) ← importWithPlan implicitInit {} true plan |>.run
   let extra : Array Import := #[{module := `Std, isMeta := true}, {module := `Lean, isMeta := true}]
   let (_, cache) ← importWithPlan extra {} true plan |>.run s
   IO.eprintln s!"shared Lean: preloaded {s.moduleNames.size} Init modules, {cache.moduleNames.size} total"
   let shared : PreloadedImports := { initPrefix := s, library := cache, reportReuse }
-  preloadedImports.set (some (← unsafe Runtime.markPersistent shared))
+  preloadedImports.set (some (← unsafe Runtime.markPersistentUnshared shared))
 
 /--
 Creates environment object from given imports.
@@ -3077,7 +3095,7 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
     let start ← if leakEnv && level == .exported && loadCodegenIR &&
         imports.extract 0 implicitInit.size == implicitInit then preloadedImports.get else pure none
-    let (base, rest, mode) ← match start with
+    let (base, rest, cache?) ← match start with
       | some shared => do
         if shared.initPrefix.moduleNames.any (arts.contains ·) then
           throw <| IO.userError "project overrides a preloaded Init module"
@@ -3086,10 +3104,10 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
           unless (← path.findRootWithExt "olean" (.mkSimple pkg)) == some root do
             throw <| IO.userError s!"project shadows preloaded package {pkg}"
         shared.reportReuse (!plugins.isEmpty)
-        pure (shared.initPrefix, imports.extract implicitInit.size imports.size, ImportMode.worker shared.library)
-      | none => pure (default, imports, ImportMode.ordinary)
+        pure (shared.initPrefix, imports.extract implicitInit.size imports.size, some shared.library)
+      | none => pure (default, imports, none)
     let (_, s) ← importWithPlan rest arts (level < .private)
-      { level, irSig := false, codegen := loadCodegenIR, mode } |>.run base
+      { level, irSig := false, codegen := loadCodegenIR, cache? } |>.run base
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level) (loadCodegenIR := loadCodegenIR)
       s imports opts trustLevel
 

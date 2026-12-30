@@ -5,254 +5,257 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 */
 #pragma once
-#include <tuple>
-#include <type_traits>
 #include <functional>
-#include <vector>
-#include <cstring>
+#include <limits>
+#include <memory>
+#include <utility>
 #include "runtime/interrupt.h"
 #include "kernel/expr.h"
 #include "kernel/expr_maps.h"
 #include "util/alloc.h"
 
 namespace lean {
+/* The cache of `replace_rec_fn` and similar traversals maps a subterm (by address) and an offset
+   to its result. The first entries are stored in a flat array, then moved to an open-addressed
+   table. Keys are borrowed from the traversed term. */
+template<bool own_values>
+class replace_cache_core {
+    struct slot {
+        lean_object * m_key;
+        unsigned      m_offset;
+        uint32_t      m_epoch;
+        lean_object * m_val;
+    };
+    struct storage {
+        std::unique_ptr<slot[]> entries;
+        size_t mask;
+        uint32_t epoch;
+    };
+    // A traversal takes exclusive ownership of the table. A nested traversal gets a separate table.
+    static inline thread_local storage s_spare{};
+    static constexpr size_t max_retained_capacity = 65536;
+    // Small traversals need neither hashing nor a zero-initialized table.
+    static constexpr size_t initial_capacity = 8;
+    slot m_initial[initial_capacity];
+    std::unique_ptr<slot[]> m_slots;
+    size_t m_mask  = 0;
+    size_t m_size  = 0;
+    uint32_t m_epoch = 1;
 
-struct replace_slot {
-    lean_object * key;
-    lean_object * val;
-    uint32_t      offset;
-    uint32_t      epoch;
+    static size_t hash_of(lean_object * k, unsigned offset) {
+        uint64_t h = (reinterpret_cast<uint64_t>(k) >> 3) ^ (static_cast<uint64_t>(offset) * 0x9E3779B97F4A7C15ull);
+        h *= 0xBF58476D1CE4E5B9ull;
+        return static_cast<size_t>(h ^ (h >> 31));
+    }
+    void place(lean_object * k, unsigned offset, lean_object * v) {
+        size_t i = hash_of(k, offset) & m_mask;
+        while (m_slots[i].m_epoch == m_epoch)
+            i = (i + 1) & m_mask;
+        m_slots[i] = slot{k, offset, m_epoch, v};
+    }
+    void grow() {
+        if constexpr (!own_values) {
+            if (!m_slots && s_spare.entries) {
+                m_slots = std::move(s_spare.entries);
+                m_mask = s_spare.mask;
+                m_epoch = s_spare.epoch + 1;
+                for (auto const & s : m_initial)
+                    place(s.m_key, s.m_offset, s.m_val);
+                return;
+            }
+        }
+        size_t old_cap = m_slots ? m_mask + 1 : initial_capacity;
+        // Start hashing with room for 64 entries. Grow small tables fourfold to
+        // avoid repeated rehashing, then double to bound the space overhead.
+        size_t cap = !m_slots ? 128 : (m_size < 4096 ? 8 : 4) * m_size;
+        auto old = std::exchange(m_slots, std::make_unique<slot[]>(cap));
+        m_mask = cap - 1;
+        slot * entries = old ? old.get() : m_initial;
+        for (size_t i = 0; i < old_cap; i++)
+            if (entries[i].m_epoch == m_epoch)
+                place(entries[i].m_key, entries[i].m_offset, entries[i].m_val);
+    }
+    lean_object * find_initial(lean_object * k, unsigned offset) const {
+        for (size_t i = 0; i < m_size; i++)
+            if (m_initial[i].m_key == k && m_initial[i].m_offset == offset)
+                return m_initial[i].m_val;
+        return nullptr;
+    }
+public:
+    replace_cache_core() {}
+    replace_cache_core(replace_cache_core const &) = delete;
+    ~replace_cache_core() {
+        if constexpr (own_values) {
+            slot * entries = m_slots ? m_slots.get() : m_initial;
+            size_t count = m_slots ? m_mask + 1 : m_size;
+            for (size_t i = 0; i < count; i++)
+                if (entries[i].m_epoch == m_epoch)
+                    lean_dec(entries[i].m_val);
+        } else if (m_slots && m_mask < max_retained_capacity &&
+                   m_epoch != std::numeric_limits<uint32_t>::max() &&
+                   (!s_spare.entries || m_mask > s_spare.mask)) {
+            s_spare = {std::move(m_slots), m_mask, m_epoch};
+        }
+    }
+    /* The cached result for `k` at `offset`, or `nullptr`; borrowed. */
+    lean_object * find(lean_object * k, unsigned offset = 0) const {
+        if (!m_slots)
+            return find_initial(k, offset);
+        size_t i = hash_of(k, offset) & m_mask;
+        while (m_slots[i].m_epoch == m_epoch) {
+            if (m_slots[i].m_key == k && m_slots[i].m_offset == offset)
+                return m_slots[i].m_val;
+            i = (i + 1) & m_mask;
+        }
+        return nullptr;
+    }
+    void insert_new(lean_object * k, unsigned offset, object_ref const & v) {
+        lean_assert(!find(k, offset));
+        if (!m_slots && m_size < initial_capacity) {
+            m_initial[m_size] = slot{k, offset, m_epoch, v.raw()};
+        } else {
+            if (!m_slots || 2 * (m_size + 1) > m_mask + 1)
+                grow();
+            place(k, offset, v.raw());
+        }
+        if constexpr (own_values) lean_inc(v.raw());
+        m_size++;
+    }
 };
 
-static inline size_t replace_hash(lean_object * key, uint32_t offset) {
-    uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key)) >> 3)
-               ^ (static_cast<uint64_t>(offset) * 0x9e3779b97f4a7c15ULL);
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return static_cast<size_t>(h);
+using replace_cache = replace_cache_core<true>;
+
+// A single top-down replacement keeps every visited result alive. A sibling sits in a
+// local variable until update_* either reuses its parent or transfers it to a new one.
+// In both cases the result retains all visited children. Traversals that discard children
+// (e.g. beta reduction after instantiating metavariables) must use the owning cache.
+using borrowed_replace_cache = replace_cache_core<false>;
+
+// The `expr(r, true)` constructor internally calls the generic `inc(r)`.
+// A live `Expr` is always a heap object, so we can skip the scalar check.
+inline expr retain_expr(b_obj_arg e) {
+    lean_inc_ref(e);
+    return expr(e);
 }
 
-struct replace_cache {
-    static constexpr size_t CAPACITY = 65536;
-    static constexpr size_t MASK = CAPACITY - 1;
-    static constexpr size_t MAX_LOAD = CAPACITY / 2;
-
-    replace_slot                m_slots[CAPACITY];
-    std::vector<lean_object *>  m_to_dec;
-    uint32_t                    m_epoch = 0;
-    bool                        m_in_use = false;
-
-    replace_cache() = default;
-    ~replace_cache() {
-        for (lean_object * o : m_to_dec) {
-            lean_dec_ref(o);
-        }
-        m_to_dec.clear();
-    }
-
-    uint32_t acquire() {
-        if (LEAN_UNLIKELY(m_epoch > 0xFFFF0000u)) {
-            std::memset(m_slots, 0, sizeof(m_slots));
-            m_epoch = 0;
-        }
-        m_in_use = true;
-        return ++m_epoch;
-    }
-
-    void release() {
-        for (lean_object * o : m_to_dec) {
-            lean_dec_ref(o);
-        }
-        m_to_dec.clear();
-        m_in_use = false;
-    }
+/* The default `skip` of `replace_tpl`: no subterm is skipped. */
+struct replace_skip_none {
+    bool operator()(expr const &, unsigned) const { return false; }
 };
 
-replace_cache & get_thread_replace_cache();
+/** \brief Top-down expression replacement with an optional cache for shared subterms.
 
-class replace_cache_scope {
-    replace_cache *            m_tls = nullptr;
-    replace_slot *             m_slots = nullptr;
-    size_t                     m_mask = 0;
-    size_t                     m_count = 0;
-    size_t                     m_max_load = 0;
-    uint32_t                   m_epoch = 0;
-    std::vector<replace_slot>  m_dyn;
-    std::vector<lean_object *> m_local_to_dec;
+    Both callbacks receive a subterm `e` and the number of binders `offset` crossed
+    since the root. The same subterm can have different replacements at different
+    depths, so the cache key includes both the address of `e` and `offset`.
 
-    void grow(size_t new_cap) {
-        std::vector<replace_slot> next(new_cap, replace_slot{nullptr, nullptr, 0, 0});
-        size_t new_mask = new_cap - 1;
-        if (m_slots) {
-            size_t old_cap = m_mask + 1;
-            uint32_t ep = m_epoch;
-            for (size_t i = 0; i < old_cap; ++i) {
-                replace_slot const & s = m_slots[i];
-                if (s.epoch == ep) {
-                    size_t idx = replace_hash(s.key, s.offset) & new_mask;
-                    while (next[idx].epoch != 0) idx = (idx + 1) & new_mask;
-                    next[idx] = {s.key, s.val, s.offset, 1};
-                }
-            }
-            if (m_tls) {
-                m_local_to_dec.swap(m_tls->m_to_dec);
-                m_tls->m_in_use = false;
-                m_tls = nullptr;
-            }
-        }
-        m_dyn = std::move(next);
-        m_slots = m_dyn.data();
-        m_mask = new_mask;
-        m_max_load = new_cap / 2;
-        m_epoch = 1;
+    `F` is the type of the replacement function. If `f(e, offset)` returns
+    `some_expr(r)`, use `r` without visiting the children of `e`. If it returns
+    `none_expr()`, recursively replace the children and update `e`.
+
+    `S` is the type of the optional shortcut `skip`. It runs before the cache lookup
+    and before `f`. A Boolean shortcut can return `true` to reuse `e`. A pointer
+    shortcut can return a borrowed `expr const *` to an existing result, for example
+    an entry in a substitution array. The pointer must remain valid until the caller
+    copies the `expr` handle. Either shortcut must agree with the full traversal.
+    Returning `false` or `nullptr` continues with the usual lookup and visit. */
+template<typename F, typename S, bool track_binders = true>
+class replace_rec_fn {
+    static constexpr unsigned binder_step = track_binders ? 1 : 0;
+    borrowed_replace_cache m_cache;
+    F const & m_f;
+    S         m_skip;
+    bool      m_use_cache;
+
+    /* If `shared` is true, the lookup for `(e.raw(), offset)` missed. Since then, recursive
+       calls could only have added keys for strict subterms of `e`. Expressions are acyclic,
+       so none of these can be `e` itself. We can use `insert_new` without a second lookup. */
+    // The recursive calls return one owned pointer. Rewrap it in an expr before visiting a sibling.
+    lean_obj_res save_result(expr const & e, unsigned offset, expr r, bool shared) {
+        if (shared)
+            m_cache.insert_new(e.raw(), offset, r);
+        return r.steal();
     }
 
-    void init() {
-        replace_cache & tls = get_thread_replace_cache();
-        if (LEAN_LIKELY(!tls.m_in_use)) {
-            m_epoch = tls.acquire();
-            m_tls = &tls;
-            m_slots = tls.m_slots;
-            m_mask = replace_cache::MASK;
-            m_max_load = replace_cache::MAX_LOAD;
-        } else {
-            grow(256);
-        }
+    static expr const * reuse(expr const & e, bool skip) { return skip ? &e : nullptr; }
+    static expr const * reuse(expr const &, expr const * r) { return r; }
+
+    LEAN_ALWAYS_INLINE expr apply(expr const & e, unsigned offset) {
+        if (expr const * r = reuse(e, m_skip(e, offset)))
+            return retain_expr(r->raw());
+        return expr(apply_core(e, offset));
     }
 
-public:
-    replace_cache_scope() = default;
-    ~replace_cache_scope() {
-        if (m_tls) {
-            m_tls->release();
-        } else if (!m_local_to_dec.empty()) {
-            for (lean_object * o : m_local_to_dec) {
-                lean_dec_ref(o);
-            }
-        }
-    }
-
-    lean_object * find(lean_object * key, uint32_t offset) const {
-        if (!m_slots) return nullptr;
-        size_t idx = replace_hash(key, offset) & m_mask;
-        uint32_t ep = m_epoch;
-        while (true) {
-            replace_slot const & s = m_slots[idx];
-            if (s.epoch != ep) return nullptr;
-            if (s.key == key && s.offset == offset) return s.val;
-            idx = (idx + 1) & m_mask;
-        }
-    }
-
-    void insert(lean_object * key, uint32_t offset, lean_object * val) {
-        if (LEAN_UNLIKELY(!m_slots)) init();
-        if (LEAN_UNLIKELY(m_count >= m_max_load)) {
-            grow((m_mask + 1) * 2);
-        }
-        if (!lean_is_scalar(val) && lean_has_rc(val)) {
-            lean_inc_ref(val);
-            if (m_tls) {
-                m_tls->m_to_dec.push_back(val);
-            } else {
-                m_local_to_dec.push_back(val);
-            }
-        }
-        size_t idx = replace_hash(key, offset) & m_mask;
-        uint32_t ep = m_epoch;
-        while (true) {
-            replace_slot & s = m_slots[idx];
-            if (s.epoch != ep) {
-                s.key    = key;
-                s.val    = val;
-                s.offset = offset;
-                s.epoch  = ep;
-                ++m_count;
-                return;
-            }
-            if (s.key == key && s.offset == offset) {
-                s.val = val;
-                return;
-            }
-            idx = (idx + 1) & m_mask;
-        }
-    }
-};
-
-template<typename Policy>
-class replace_custom_fn {
-    replace_cache_scope m_cache;
-    Policy const &      m_policy;
-    bool                m_use_cache;
-
-    expr save_result(expr const & e, unsigned offset, expr r, bool shared) {
-        if (shared) {
-            m_cache.insert(e.raw(), offset, r.raw());
-        }
-        return r;
-    }
-
-    expr apply(expr const & e, unsigned offset) {
-        if (m_policy.should_return_self(e, offset)) {
-            return e;
-        }
-        if (Policy::only_atomic && is_atomic(e)) {
-            return m_policy.visit_atomic(e, offset);
-        }
+    lean_obj_res apply_core(expr const & e, unsigned offset) {
         bool shared = false;
-        if (m_use_cache && !is_likely_unshared(e)) {
-            if (lean_object * cached = m_cache.find(e.raw(), offset)) {
-                return expr(cached, true);
+        if (m_use_cache && (track_binders ? !is_likely_unshared(e) : is_shared(e))) {
+            if (lean_object * r = m_cache.find(e.raw(), offset)) {
+                lean_inc_ref(r);
+                return r;
             }
             shared = true;
         }
-        if (!Policy::only_atomic) {
-            if (optional<expr> r = m_policy.visit(e, offset)) {
-                return save_result(e, offset, std::move(*r), shared);
+        return visit(e, offset, shared);
+    }
+
+    lean_obj_res visit(expr const & e, unsigned offset, bool shared) {
+        if (optional<expr> r = m_f(e, offset)) {
+            return save_result(e, offset, std::move(*r), shared);
+        } else {
+            switch (e.kind()) {
+            case expr_kind::Const: case expr_kind::Sort:
+            case expr_kind::BVar:  case expr_kind::Lit:
+            case expr_kind::MVar:  case expr_kind::FVar:
+                return save_result(e, offset, retain_expr(e.raw()), shared);
+            case expr_kind::MData:
+                return save_result(e, offset, update_mdata(e, apply(mdata_expr(e), offset)), shared);
+            case expr_kind::Proj:
+                return save_result(e, offset, update_proj(e, apply(proj_expr(e), offset)), shared);
+            case expr_kind::App: {
+                expr new_f = apply(app_fn(e), offset);
+                expr new_a = apply(app_arg(e), offset);
+                return save_result(e, offset, update_app(e, std::move(new_f), std::move(new_a)), shared);
             }
+            case expr_kind::Pi: case expr_kind::Lambda: {
+                expr new_d = apply(binding_domain(e), offset);
+                expr new_b = apply(binding_body(e), offset + binder_step);
+                return save_result(e, offset, update_binding(e, std::move(new_d), std::move(new_b)), shared);
+            }
+            case expr_kind::Let: {
+                expr new_t = apply(let_type(e), offset);
+                expr new_v = apply(let_value(e), offset);
+                expr new_b = apply(let_body(e), offset + binder_step);
+                return save_result(e, offset, update_let(e, std::move(new_t), std::move(new_v), std::move(new_b)), shared);
+            }
+            }
+            lean_unreachable();
         }
-        switch (e.kind()) {
-        case expr_kind::Const: case expr_kind::Sort:
-        case expr_kind::BVar:  case expr_kind::Lit:
-        case expr_kind::MVar:  case expr_kind::FVar:
-            return e;
-        case expr_kind::MData: {
-            expr new_e = apply(mdata_expr(e), offset);
-            return save_result(e, offset, update_mdata(e, new_e), shared);
-        }
-        case expr_kind::Proj: {
-            expr new_e = apply(proj_expr(e), offset);
-            return save_result(e, offset, update_proj(e, new_e), shared);
-        }
-        case expr_kind::App: {
-            expr new_f = apply(app_fn(e), offset);
-            expr new_a = apply(app_arg(e), offset);
-            return save_result(e, offset, update_app(e, new_f, new_a), shared);
-        }
-        case expr_kind::Pi: case expr_kind::Lambda: {
-            expr new_d = apply(binding_domain(e), offset);
-            expr new_b = apply(binding_body(e), offset+1);
-            return save_result(e, offset, update_binding(e, new_d, new_b), shared);
-        }
-        case expr_kind::Let: {
-            expr new_t = apply(let_type(e), offset);
-            expr new_v = apply(let_value(e), offset);
-            expr new_b = apply(let_body(e), offset+1);
-            return save_result(e, offset, update_let(e, new_t, new_v, new_b), shared);
-        }
-        }
-        lean_unreachable();
     }
 public:
-    replace_custom_fn(Policy const & policy, bool use_cache = true):
-        m_policy(policy),
-        m_use_cache(use_cache) {}
-    expr operator()(expr const & e) { return apply(e, 0); }
+    replace_rec_fn(F const & f, S const & skip, bool use_cache):m_f(f), m_skip(skip), m_use_cache(use_cache) {}
+
+    /* `&&` guards against reusing a named visitor for a second root. Once the first
+       input or result is released, the cache may contain dangling pointers. */
+    expr operator()(expr const & e) && {
+        // The root can only occur once in its own traversal.
+        if (expr const * r = reuse(e, m_skip(e, 0)))
+            return retain_expr(r->raw());
+        return expr(visit(e, 0, false));
+    }
 };
 
-template<typename Policy>
-inline expr replace_custom(expr const & e, Policy const & policy, bool use_cache = true) {
-    return replace_custom_fn<Policy>(policy, use_cache)(e);
+/** \brief `replace` for a statically known `f`, avoiding the `std::function` indirection at every visited node.
+    See `replace_rec_fn` for the contracts of `f` and `skip`. */
+template<typename F, typename S = replace_skip_none>
+expr replace_tpl(expr const & e, F const & f, bool use_cache = true, S const & skip = S()) {
+    return replace_rec_fn<F, S>(f, skip, use_cache)(e);
+}
+
+// An offset-independent substitution can reuse the same result at different binder depths.
+template<typename F, typename S = replace_skip_none>
+expr replace_unscoped(expr const & e, F const & f, S const & skip = S()) {
+    auto visit = [&](expr const & m, unsigned) { return f(m); };
+    return replace_rec_fn<decltype(visit), S, false>(visit, skip, true)(e);
 }
 
 /**
@@ -266,23 +269,5 @@ inline expr replace_custom(expr const & e, Policy const & policy, bool use_cache
 expr replace(expr const & e, std::function<optional<expr>(expr const &, unsigned)> const & f, bool use_cache = true);
 inline expr replace(expr const & e, std::function<optional<expr>(expr const &)> const & f, bool use_cache = true) {
     return replace(e, [&](expr const & e, unsigned) { return f(e); }, use_cache);
-}
-
-template<typename F>
-struct functor_replace_policy {
-    static constexpr bool only_atomic = false;
-    F const & m_f;
-    bool should_return_self(expr const &, unsigned) const { return false; }
-    expr visit_atomic(expr const & e, unsigned) const { return e; }
-    optional<expr> visit(expr const & e, unsigned offset) const {
-        return m_f(e, offset);
-    }
-};
-
-template<typename F>
-requires std::is_invocable_r_v<optional<expr>, F const &, expr const &, unsigned> &&
-         (!std::is_same_v<std::remove_cvref_t<F>, std::function<optional<expr>(expr const &, unsigned)>>)
-inline expr replace(expr const & e, F const & f, bool use_cache = true) {
-    return replace_custom(e, functor_replace_policy<F>{f}, use_cache);
 }
 }
