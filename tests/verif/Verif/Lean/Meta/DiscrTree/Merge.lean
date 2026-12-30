@@ -197,7 +197,7 @@ theorem Key.quickCmp_spec (a b : Key) : a.quickCmp b = compareOfLessAndBEq a b :
   have hlt : a.quickCmp b = .lt ↔ a < b := by
     cases a <;> cases b <;>
       simp [Nat.compare_eq_lt, Key.quickCmp, Key.lt_iff, Key.lt, Key.ctorIdx, compareOfLessAndBEq,
-        Ordering.then_eq_lt, Name.quickCmp_eq_iff, Name.quickLt, ← fvar_eq, and_assoc]
+        Ordering.then_eq_lt, Name.quickCmp_eq_iff, Name.quickLt_iff, ← fvar_eq, and_assoc]
     grind
   have heq : a.quickCmp b = .eq ↔ a = b := by
     cases a <;> cases b <;>
