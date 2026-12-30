@@ -76,7 +76,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ccache libuv1-dev libssl-dev pkgconf bolt-19 libbolt-19-dev
+          sudo apt-get install -y cmake ccache libuv1-dev libssl-dev pkgconf clang-19 bolt-19 libbolt-19-dev
 
       - name: Cache ccache
         uses: actions/cache@v4
@@ -178,6 +178,8 @@ jobs:
 
       - name: Test elaboration and compilation
         if: env.PGO_MODE != 'instrument' && env.BOLT_MODE != 'instrument'
+        env:
+          TEST_LLVM_CC: clang-19
         run: |
           ctest --test-dir build/stage1 --output-on-failure \
             --parallel "$(nproc)" --no-tests=error \
