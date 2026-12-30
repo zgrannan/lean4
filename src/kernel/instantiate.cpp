@@ -87,34 +87,39 @@ extern "C" LEAN_EXPORT object * lean_expr_instantiate1(object * a0, object * e0)
     return r.steal();
 }
 
-static object * lean_expr_instantiate_core(b_obj_arg a0, size_t n, object** subst) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
+template<bool reverse>
+static object * lean_expr_instantiate_core(b_obj_arg a0, size_t n, object * const * subst) {
+    expr const & a = TO_REF(expr, a0);
     if (!has_loose_bvars(a) || n == 0) {
         lean_inc(a0);
         return a0;
     }
-    expr r = instantiate_core<false>(a, n, [=](size_t i) -> expr const & {
+    expr r = instantiate_core<reverse>(a, n, [=](size_t i) -> expr const & {
         return TO_REF(expr, subst[i]);
     });
     return r.steal();
 }
 
-extern "C" LEAN_EXPORT object * lean_expr_instantiate(b_obj_arg a, b_obj_arg subst) {
-    return lean_expr_instantiate_core(a, lean_array_size(subst), lean_array_cptr(subst));
+template<bool reverse>
+static object * lean_expr_instantiate_range_core(b_obj_arg a, b_obj_arg begin, b_obj_arg end, b_obj_arg subst) {
+    constexpr char const * invalid_range = reverse ? "invalid range for Expr.instantiateRevRange"
+                                                   : "invalid range for Expr.instantiateRange";
+    if (!lean_is_scalar(begin) || !lean_is_scalar(end))
+        lean_internal_panic(invalid_range);
+    usize b = lean_unbox(begin);
+    usize e = lean_unbox(end);
+    if (b > e || e > lean_array_size(subst))
+        lean_internal_panic(invalid_range);
+    return lean_expr_instantiate_core<reverse>(a, e - b, lean_array_cptr(subst) + b);
 }
 
-extern "C" LEAN_EXPORT object * lean_expr_instantiate_range(b_obj_arg a, b_obj_arg begin, b_obj_arg end, b_obj_arg subst) {
-    if (!lean_is_scalar(begin) || !lean_is_scalar(end)) {
-        lean_internal_panic("invalid range for Expr.instantiateRange");
-    } else {
-        usize sz = lean_array_size(subst);
-        usize b  = lean_unbox(begin);
-        usize e  = lean_unbox(end);
-        if (b > e || e > sz) {
-            lean_internal_panic("invalid range for Expr.instantiateRange");
-        }
-        return lean_expr_instantiate_core(a, e - b, lean_array_cptr(subst) + b);
-    }
+extern "C" LEAN_EXPORT object * lean_expr_instantiate(b_obj_arg a, b_obj_arg subst) {
+    return lean_expr_instantiate_core<false>(a, lean_array_size(subst), lean_array_cptr(subst));
+}
+
+extern "C" LEAN_EXPORT object * lean_expr_instantiate_range(
+    b_obj_arg a, b_obj_arg begin, b_obj_arg end, b_obj_arg subst) {
+    return lean_expr_instantiate_range_core<false>(a, begin, end, subst);
 }
 
 expr instantiate_rev(expr const & a, size_t n, expr const * subst) {
@@ -123,34 +128,13 @@ expr instantiate_rev(expr const & a, size_t n, expr const * subst) {
     return instantiate_core<true>(a, n, [=](size_t i) -> expr const & { return subst[i]; });
 }
 
-static object * lean_expr_instantiate_rev_core(object * a0, size_t n, object ** subst) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
-    if (!has_loose_bvars(a) || n == 0) {
-        lean_inc(a0);
-        return a0;
-    }
-    expr r = instantiate_core<true>(a, n, [=](size_t i) -> expr const & {
-        return TO_REF(expr, subst[i]);
-    });
-    return r.steal();
-}
-
 extern "C" LEAN_EXPORT object * lean_expr_instantiate_rev(b_obj_arg a, b_obj_arg subst) {
-    return lean_expr_instantiate_rev_core(a, lean_array_size(subst), lean_array_cptr(subst));
+    return lean_expr_instantiate_core<true>(a, lean_array_size(subst), lean_array_cptr(subst));
 }
 
-extern "C" LEAN_EXPORT object * lean_expr_instantiate_rev_range(b_obj_arg a, b_obj_arg begin, b_obj_arg end, b_obj_arg subst) {
-    if (!lean_is_scalar(begin) || !lean_is_scalar(end)) {
-        lean_internal_panic("invalid range for Expr.instantiateRevRange");
-    } else {
-        usize sz = lean_array_size(subst);
-        usize b  = lean_unbox(begin);
-        usize e  = lean_unbox(end);
-        if (b > e || e > sz) {
-            lean_internal_panic("invalid range for Expr.instantiateRevRange");
-        }
-        return lean_expr_instantiate_rev_core(a, e - b, lean_array_cptr(subst) + b);
-    }
+extern "C" LEAN_EXPORT object * lean_expr_instantiate_rev_range(
+    b_obj_arg a, b_obj_arg begin, b_obj_arg end, b_obj_arg subst) {
+    return lean_expr_instantiate_range_core<true>(a, begin, end, subst);
 }
 
 static expr apply_beta_rec(expr const & e, size_t i, size_t num_rev_args, expr const * rev_args, bool preserve_data, bool zeta) {
@@ -294,7 +278,7 @@ extern "C" LEAN_EXPORT object * lean_expr_instantiate_beta_rev_range(b_obj_arg a
         }
     }
     if (!has_lam) {
-        return lean_expr_instantiate_rev_core(a0, n, s);
+        return lean_expr_instantiate_core<true>(a0, n, s);
     }
     expr r = instantiate_beta_rev_fn(n, s)(a);
     return r.steal();
