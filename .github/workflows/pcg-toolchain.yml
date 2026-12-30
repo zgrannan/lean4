@@ -76,7 +76,11 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ccache libuv1-dev libssl-dev pkgconf clang-19 bolt-19 libbolt-19-dev
+          packages=(cmake ccache libuv1-dev libssl-dev pkgconf clang-19 bolt-19 libbolt-19-dev)
+          if [[ "${{ matrix.arch }}" = aarch64 && "$BOLT_MODE" != none ]]; then
+            packages+=(lld-19)
+          fi
+          sudo apt-get install -y "${packages[@]}"
 
       - name: Cache ccache
         uses: actions/cache@v4
@@ -115,7 +119,13 @@ jobs:
           ldflags="-Wl,--as-needed -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed"
           bolt_flags=()
           if [ "$BOLT_MODE" != none ]; then
-            bolt_flags=("-DLEANSHARED_LINKER_FLAGS=-Wl,--emit-relocs")
+            shared_flags=("-Wl,--emit-relocs")
+            if [ "${{ matrix.arch }}" = aarch64 ]; then
+              # AArch64 branches to relocated code must stay within ±128 MiB.
+              # LLD places read-only data before code and --no-huge-pages limits padding.
+              shared_flags+=(-B/usr/lib/llvm-19/bin/ -fuse-ld=lld)
+            fi
+            bolt_flags=("-DLEANSHARED_LINKER_FLAGS=${shared_flags[*]}")
           fi
           case "$PGO_MODE" in
             instrument) flags=$(pgo_flags generate "$GCDA" "${{ matrix.march }}")
@@ -172,6 +182,9 @@ jobs:
               -split-all-cold
               -dyno-stats
             )
+          fi
+          if [ "${{ matrix.arch }}" = aarch64 ]; then
+            options+=(--no-huge-pages)
           fi
           /usr/lib/llvm-19/bin/llvm-bolt "$so" -o "$so.bolt" --thread-count=1 "${options[@]}"
           mv "$so.bolt" "$so"
