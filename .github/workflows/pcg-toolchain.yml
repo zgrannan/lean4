@@ -112,7 +112,11 @@ jobs:
       - name: Configure
         run: |
           source script/pcg_pgo_flags.sh
-          ldflags="-Wl,--emit-relocs -Wl,--as-needed -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed"
+          ldflags="-Wl,--as-needed -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed"
+          bolt_flags=()
+          if [ "$BOLT_MODE" != none ]; then
+            bolt_flags=("-DLEANSHARED_LINKER_FLAGS=-Wl,--emit-relocs")
+          fi
           case "$PGO_MODE" in
             instrument) flags=$(pgo_flags generate "$GCDA" "${{ matrix.march }}")
                         ldflags="$ldflags -fprofile-generate" ;;
@@ -124,11 +128,53 @@ jobs:
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
             -DCADICAL_EXTRA_CXX_FLAGS="-fno-reorder-blocks-and-partition" \
             -DLEAN_STANDALONE=ON \
+            "${bolt_flags[@]}" \
             "-DLEAN_EXTRA_LINKER_FLAGS=$ldflags" \
             "-DLEAN_EXTRA_CXX_FLAGS=$flags" "-DLEANC_EXTRA_CC_FLAGS=$flags"
 
       - name: Build
         run: make -C build -j"$(nproc)"
+
+      - name: Apply LLVM BOLT to libleanshared.so
+        if: env.BOLT_MODE != 'none'
+        run: |
+          stage=build/stage1
+          so="$stage/lib/lean/libleanshared.so"
+          if [ "$BOLT_MODE" = instrument ]; then
+            # Instrumenting the full library exceeds the runner's memory limit.
+            hot="$RUNNER_TEMP/bolt-hot"
+            mkdir "$hot"
+            for archive in "$stage"/lib/lean/{libLean,libInit,libStd,libleancpp}.a \
+                           "$stage/runtime/libleanrt_initial-exec.a"; do
+              objcopy --only-section '.text.hot*' --remove-relocations '.text.hot*' \
+                "$archive" "$hot/${archive##*/}"
+            done
+            nm --quiet --defined-only --just-symbols "$hot"/*.a > "$hot/names"
+            sort -u "$hot/names" > "$hot/functions"
+            if [ ! -s "$hot/functions" ]; then
+              echo "::error::GCC emitted no hot functions for BOLT to instrument"
+              exit 1
+            fi
+            options=(
+              --instrument
+              --funcs-file-no-regex="$hot/functions"
+              --instrumentation-file="$BOLT_FDATA_DIR/prof.fdata"
+              --instrumentation-file-append-pid
+            )
+          else
+            xz -dc "script/pgo/bolt-${{ matrix.arch }}.fdata.xz" > "$RUNNER_TEMP/bolt.fdata"
+            options=(
+              -data="$RUNNER_TEMP/bolt.fdata"
+              --lite=1
+              -reorder-blocks=ext-tsp
+              -reorder-functions=cdsort
+              -split-functions
+              -split-all-cold
+              -dyno-stats
+            )
+          fi
+          /usr/lib/llvm-19/bin/llvm-bolt "$so" -o "$so.bolt" --thread-count=1 "${options[@]}"
+          mv "$so.bolt" "$so"
 
       - name: Test elaboration and compilation
         if: env.PGO_MODE != 'instrument' && env.BOLT_MODE != 'instrument'
@@ -146,39 +192,9 @@ jobs:
           libdir=/usr/lib/${{ matrix.arch }}-linux-gnu
           cp -L "$libdir/libuv.so.1" "dist/$TOOLCHAIN/lib/lean/"
           cp "$libdir"/{libuv,libssl,libcrypto}.a "dist/$TOOLCHAIN/lib/lean/"
-
-      - name: Apply LLVM BOLT to libleanshared.so
-        run: |
-          so="dist/$TOOLCHAIN/lib/lean/libleanshared.so"
-          bolt=/usr/lib/llvm-19/bin/llvm-bolt
-          case "$BOLT_MODE" in
-            instrument)
-              "$bolt" "$so" -o "$so.bolt" \
-                --skip-funcs='^(runtime_initialize_|meta_initialize_|initialize_|.*___regBuiltin_|.*___closed__|.*_initFn_|lean_obj_once|l_Lean_Lsp_|l_Lean_Server_|l_Lean_Widget_|l_Std_Http_|l_Std_Time_).*' \
-                --instrument \
-                --instrumentation-file="$BOLT_FDATA_DIR/prof.fdata" \
-                --instrumentation-file-append-pid
-              mv "$so.bolt" "$so"
-              ;;
-            use)
-              xz -dc "script/pgo/bolt-${{ matrix.arch }}.fdata.xz" > "$RUNNER_TEMP/bolt.fdata"
-              "$bolt" "$so" -o "$so.bolt" \
-                -data="$RUNNER_TEMP/bolt.fdata" \
-                -reorder-blocks=ext-tsp \
-                -reorder-functions=cdsort \
-                -split-functions \
-                -split-all-cold \
-                -split-eh \
-                -icf=1 \
-                --infer-stale-profile=1 \
-                --remove-symtab \
-                -dyno-stats
-              mv "$so.bolt" "$so"
-              ;;
-            none)
-              strip --strip-unneeded "$so"
-              ;;
-          esac
+          if [ "$BOLT_MODE" = none ]; then
+            strip --strip-unneeded "dist/$TOOLCHAIN/lib/lean/libleanshared.so"
+          fi
 
       - name: Smoke test
         run: |
@@ -191,8 +207,8 @@ jobs:
           printf 'def x : Nat := 1\n#eval x + 1\ntheorem t : x = 1 := rfl\n' > /tmp/smoke.lean
           lean /tmp/smoke.lean
           timeout 180s tests/lake/tests/sharedBuild/test.sh
-          # no flag may name a library of this machine
-          if leanc --print-ldflags | tr ' ' '\n' | grep '^/usr/'; then exit 1; fi
+          ldflags=$(leanc --print-ldflags)
+          if tr ' ' '\n' <<< "$ldflags" | grep -E '^/usr/|--emit-relocs'; then exit 1; fi
           mkdir /tmp/hello && cd /tmp/hello
           printf 'def main : IO Unit := IO.println s!"{(2 : Nat) ^ 100}"\n' > Main.lean
           lean Main.lean -c main.c

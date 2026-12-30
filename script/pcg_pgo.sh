@@ -21,7 +21,7 @@ configure() { # FLAGS LINKER_FLAGS
     -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
     -DCADICAL_EXTRA_CXX_FLAGS="-fno-reorder-blocks-and-partition" \
     -DLEAN_EXTRA_CXX_FLAGS="$1" -DLEANC_EXTRA_CC_FLAGS="$1" \
-    -DLEAN_EXTRA_LINKER_FLAGS="-Wl,--emit-relocs $2")
+    -DLEAN_EXTRA_LINKER_FLAGS="$2")
 }
 
 source "$src/script/pcg_pgo_flags.sh"
