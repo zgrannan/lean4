@@ -36,6 +36,10 @@ private def graph : ModulePriorities := Id.run do
 #guard graph.finish.priority (key `Short) > graph.finish.priority (key `Root)
 #guard graph.finish.priority (key `Root) == Task.Priority.default
 
+#guard ModulePriorities.continuationPriority false == Task.Priority.default
+#guard ModulePriorities.continuationPriority true == Task.Priority.max
+#guard ModulePriorities.continuationPriority true (needsLeanIR := true) == Task.Priority.default
+
 private def late := graph.finish.record (key `Late) #[key `Root]
 #guard late.priority (key `Late) == Task.Priority.default
 #guard late.priority (key `Root) == Task.Priority.default

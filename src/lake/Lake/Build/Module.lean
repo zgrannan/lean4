@@ -1318,8 +1318,7 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   -/
   withRegisterJob mod.name.toString do
   let presetupJob ← mod.presetup.fetch
-  let prio := if (← getBuildContext).modulePriorities?.isSome then
-    Task.Priority.max else Task.Priority.default
+  let prio := ModulePriorities.continuationPriority (← getBuildContext).modulePriorities?.isSome
   presetupJob.mapM (prio := prio) fun presetup => do
     setTrace presetup.trace
     let arts ← fetchCore presetup
@@ -1484,8 +1483,10 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
   let elabJob ← mod.elabArts.fetch
   -- Unlike elaboration, `leanir` needs the IR of all imports
   let impInfoJob ← mod.importInfo.fetch
+  let shared := (← getBuildContext).modulePriorities?.isSome
   elabJob.bindM (sync := true) fun elabArts =>
-  impInfoJob.mapM fun impInfo => do
+  let prio := ModulePriorities.continuationPriority shared (needsLeanIR := elabArts.c?.isNone)
+  impInfoJob.mapM (prio := prio) fun impInfo => do
     -- Drop the log of `impInfoJob` because it repeats that of `elabArts`
     discard takeLog
     -- Already complete because `elabArts` waits on it, which also reports its log

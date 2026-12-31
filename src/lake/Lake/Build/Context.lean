@@ -113,7 +113,7 @@ public def ModulePriorities.finish (self : ModulePriorities) : ModulePriorities 
       depths := depths.insert dep (max depth (depths.getD dep 0))
       longest := max longest depth
   -- Square roots give short chains finer priority differences. Dividing by
-  -- longest + 1 keeps the highest pool priority available for elaboration.
+  -- longest + 1 reserves the highest pool priority for module continuations.
   let bands := Task.Priority.max - Task.Priority.default
   return .ready <| depths.map fun _ depth =>
     Task.Priority.default + Nat.sqrt (depth * bands * bands / (longest + 1))
@@ -122,6 +122,11 @@ public def ModulePriorities.priority (self : ModulePriorities) (key : BuildKey) 
   match self with
   | .collecting _ => Task.Priority.default
   | .ready priorities => priorities.getD key Task.Priority.default
+
+/-- Start the selected module and publish its results before scheduling more setup work. -/
+@[inline] public def ModulePriorities.continuationPriority (shared : Bool)
+    (needsLeanIR := false) : Task.Priority :=
+  if shared && !needsLeanIR then Task.Priority.max else Task.Priority.default
 
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
