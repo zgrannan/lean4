@@ -66,20 +66,19 @@ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_co
     return o;
 }
 
-static inline lean_object * alloc_small_ctor(mi_theap_t * theap, lean_ctor_header header) {
+static inline lean_object * init_small_ctor(lean_object * o, lean_ctor_header header) {
     // Copy the packed argument intact to avoid extracting and storing its fields separately.
     constexpr size_t offset = offsetof(lean_object, m_cs_sz);
     static_assert(offset + sizeof(lean_ctor_header) == sizeof(lean_object));
     static_assert(offset + offsetof(lean_ctor_header, num_objs) == offsetof(lean_object, m_other));
     static_assert(offset + offsetof(lean_ctor_header, tag) == offsetof(lean_object, m_tag));
-    lean_object * o = alloc_small(theap, header.size);
     lean_internal_set_rc(o, 1);
     std::memcpy(reinterpret_cast<unsigned char *>(o) + offset, &header, sizeof(header));
     return o;
 }
 
 static mi_decl_noinline lean_object * alloc_small_ctor_slow(lean_ctor_header header, mi_theap_t * theap) {
-    return alloc_small_ctor(theap, header);
+    return init_small_ctor(alloc_small(theap, header.size), header);
 }
 
 extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_ctor(lean_ctor_header header) {
@@ -89,5 +88,11 @@ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_ctor(lean
     // without saving the header on every allocation. Both paths use the same allocator.
     auto * page = mi_theap_get_free_small_page(theap, small_alloc_words(sz) + MI_PADDING_WSIZE, true);
     if (LEAN_UNLIKELY(page->free == nullptr)) return alloc_small_ctor_slow(header, theap);
-    return alloc_small_ctor(theap, header);
+    lean_object * o = alloc_small(theap, sz);
+#if MI_SAMPLE != 2
+    // Fine-grained sampling can divert the allocation to a different page.
+    lean_assert(mi_ptr_page(o) == page);
+    mi_prefetch_write(page->free);
+#endif
+    return init_small_ctor(o, header);
 }

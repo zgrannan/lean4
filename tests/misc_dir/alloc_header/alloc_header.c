@@ -37,19 +37,23 @@ static int check_ctor(unsigned tag, unsigned fields, unsigned bytes) {
 }
 
 /* Keep enough constructors live to exhaust a page and force several refills. */
-static int check_refills(void) {
+static int check_refills(unsigned scalar_bytes) {
     enum { count = 16384 };
     static lean_object *live[count];
     size_t before = heartbeats();
     for (unsigned i = 0; i < count; ++i) {
-        live[i] = lean_alloc_ctor(i % 4, 2, 0);
+        live[i] = lean_alloc_ctor(i % 4, 2, scalar_bytes);
         lean_ctor_set(live[i], 0, lean_box(i));
         lean_ctor_set(live[i], 1, lean_box(0));
+        if (scalar_bytes)
+            lean_ctor_scalar_cptr(live[i])[scalar_bytes - 1] = (uint8_t)i;
     }
     CHECK(heartbeats() == before + count);
     for (unsigned i = 0; i < count; ++i) {
         CHECK(lean_is_exclusive(live[i]) && lean_ptr_tag(live[i]) == i % 4);
         CHECK(lean_ctor_num_objs(live[i]) == 2 && lean_ctor_get(live[i], 0) == lean_box(i));
+        if (scalar_bytes)
+            CHECK(lean_ctor_scalar_cptr(live[i])[scalar_bytes - 1] == (uint8_t)i);
         lean_del_object(live[i]);
     }
     return 0;
@@ -57,7 +61,8 @@ static int check_refills(void) {
 
 int main(void) {
     lean_initialize_runtime_module();
-    CHECK(check_refills() == 0);
+    CHECK(check_refills(0) == 0);
+    CHECK(check_refills(1) == 0);
     CHECK(check_ctor(0, 0, 0) == 0);
     CHECK(check_ctor(1, 1, 0) == 0);
     CHECK(check_ctor(1, 0, 1) == 0);
