@@ -1674,9 +1674,7 @@ def eoi : Parser := {
 namespace TokenMap
 
 def insert (map : TokenMap α) (k : Name) (v : α) : TokenMap α :=
-  match map.get? k with
-  | none    => Std.TreeMap.insert map k [v]
-  | some vs => Std.TreeMap.insert map k (v::vs)
+  Std.TreeMap.alter map k fun vs => some (v :: vs.getD [])
 
 instance : Inhabited (TokenMap α) where
   default := Std.TreeMap.empty

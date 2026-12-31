@@ -18,6 +18,16 @@ open Lean Parser
 syntax:65 term:65 " +++ " term:66 : term
 macro_rules | `($a +++ $b) => `($a + $b)
 
+syntax (name := lazyHigh) (priority := high) "lazy_choice" : term
+syntax (name := lazyLow) (priority := low) "lazy_choice" : term
+
+-- Register directly because the parser attribute checks category references immediately.
+declare_syntax_cat lazyForward
+def forwardDescr : ParserDescr := .cat `lazyCat 0
+run_cmd do
+  let entry := ParserExtension.Entry.parser `lazyForward ``forwardDescr true (categoryParser `lazyCat 0) 0
+  modifyEnv fun env => parserExtension.addScopedEntry (parserExtension.addEntry env entry) `N entry
+
 declare_syntax_cat lazyCat
 syntax "lc_one" : lazyCat
 syntax "[lazyCat|" lazyCat "]" : term

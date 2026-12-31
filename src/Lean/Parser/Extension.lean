@@ -292,12 +292,8 @@ unsafe def mkParserOfConstantUnsafe (env : Environment) (opts : Options) (constN
 opaque mkParserOfConstantAux (env : Environment) (opts : Options) (constName : Name)
     (compileParserDescr : ParserDescr → Except String Parser) : Except String (Bool × Parser)
 
-/--
-Compiles `d`, evaluating the parser declarations it refers to in `env` and resolving parser aliases
-in `aliases`.
--/
-partial def compileParserDescrCore (env : Environment) (opts : Options) (aliases : AliasTable Parser)
-    (categories : ParserCategories) (d : ParserDescr) : Except String Parser :=
+private partial def compileParserDescrWith (env : Environment) (opts : Options) (aliases : AliasTable Parser)
+    (hasCategory : Name → Bool) (d : ParserDescr) : Except String Parser :=
   let rec visit : ParserDescr → Except String Parser
     | ParserDescr.const n                             => AliasTable.getConst aliases n
     | ParserDescr.unary n d                           => return (← AliasTable.getUnary aliases n) (← visit d)
@@ -314,10 +310,17 @@ partial def compileParserDescrCore (env : Environment) (opts : Options) (aliases
       let (_, p) ← mkParserOfConstantAux env opts constName visit
       pure p
     | ParserDescr.cat catName prec                    =>
-      match getCategory categories catName with
-      | some _ => pure $ categoryParser catName prec
-      | none   => throwUnknownParserCategory catName
+      if hasCategory catName then pure $ categoryParser catName prec
+      else throwUnknownParserCategory catName
   visit d
+
+/--
+Compiles `d`, evaluating the parser declarations it refers to in `env` and resolving parser aliases
+in `aliases`.
+-/
+def compileParserDescrCore (env : Environment) (opts : Options) (aliases : AliasTable Parser)
+    (categories : ParserCategories) (d : ParserDescr) : Except String Parser :=
+  compileParserDescrWith env opts aliases categories.contains d
 
 def compileParserDescr (categories : ParserCategories) (d : ParserDescr) : ImportM Parser := do
   let { env, opts } ← read
@@ -370,9 +373,9 @@ Returns a parser for the imported parser declaration `declName` that evaluates a
 declaration on first use.
 -/
 private def mkLazyImportedParser (env : Environment) (opts : Options) (aliases : AliasTable Parser)
-    (categories : ParserCategories) (declName : Name) (firstTokens : FirstTokens) : Parser :=
+    (hasCategory : Name → Bool) (declName : Name) (firstTokens : FirstTokens) : Parser :=
   let p : Thunk (Except String Parser) := .mk fun _ =>
-    match mkParserOfConstantCore env opts aliases categories declName with
+    match mkParserOfConstantAux env opts declName (compileParserDescrWith env opts aliases hasCategory) with
     | .ok (_, p) => .ok p
     | .error e   => .error s!"failed to load parser `{declName}`: {e}"
   {
@@ -390,14 +393,17 @@ private def mkLazyImportedParser (env : Environment) (opts : Options) (aliases :
       | .error e => s.mkUnexpectedError e
   }
 
-private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → ImportM Entry
-  | token tk       => return Entry.token tk
-  | kind k         => return Entry.kind k
-  | category c d l => return Entry.category c d l
-  | parser catName declName leading firstTokens prio => do
-    let { env, opts } ← read
-    let p := mkLazyImportedParser env opts s.aliases s.categories declName firstTokens
-    return Entry.parser catName declName leading p prio
+@[inline] private def ParserExtension.OLeanEntry.toEntryCore (ctx : ImportM.Context)
+    (aliases : AliasTable Parser) (hasCategory : Name → Bool) : OLeanEntry → Entry
+  | token tk       => Entry.token tk
+  | kind k         => Entry.kind k
+  | category c d l => Entry.category c d l
+  | parser catName declName leading firstTokens prio =>
+    let p := mkLazyImportedParser ctx.env ctx.opts aliases hasCategory declName firstTokens
+    Entry.parser catName declName leading p prio
+
+private def ParserExtension.OLeanEntry.toEntry (s : State) (e : OLeanEntry) : ImportM Entry := do
+  return e.toEntryCore (← read) s.aliases s.categories.contains
 
 /-- On import, this runs after the imported modules' initializers, which may register aliases. -/
 private def ParserExtension.mkInitial : IO ParserExtension.State := do
@@ -407,12 +413,28 @@ private def ParserExtension.mkInitial : IO ParserExtension.State := do
   let aliases    ← parserAliasesRef.get
   pure { tokens, kinds, categories, aliases }
 
+private def ParserExtension.importGlobals
+    (entries : Array (Array (ScopedEnvExtension.Entry OLeanEntry))) : ImportM State := do
+  let ctx ← read
+  let mut s ← mkInitial
+  let aliases := s.aliases
+  -- Each lazy parser needs the category names visible at its declaration. Capturing
+  -- the full tables here would retain every intermediate version during import.
+  let mut names := s.categories.foldl (init := ({} : NameSet)) fun ns n _ => ns.insert n
+  for group in entries do
+    for entry in group do
+      let .global e := entry | continue
+      s := addEntryImpl s (e.toEntryCore ctx aliases names.contains)
+      if let .category name .. := e then names := names.insert name
+  return s
+
 builtin_initialize parserExtension : ParserExtension ←
   registerScopedEnvExtension {
     mkInitial       := ParserExtension.mkInitial
     addEntry        := ParserExtension.addEntryImpl
     toOLeanEntry    := ParserExtension.Entry.toOLeanEntry
     ofOLeanEntry    := ParserExtension.OLeanEntry.toEntry
+    importGlobals   := ParserExtension.importGlobals
   }
 
 def getParserCategory? (env : Environment) (catName : Name) : Option ParserCategory :=
