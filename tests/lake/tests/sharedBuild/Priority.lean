@@ -9,6 +9,7 @@ open Lake
 private def key (name : Lean.Name) := BuildKey.packageModule `app name
 private def base := BuildKey.packageModule `lib `Base
 private def chain (i : Nat) := key (.num `Chain i)
+private def longestPath := 32
 private def empty := ModulePriorities.collecting []
 
 #guard empty.priority base == Task.Priority.default
@@ -18,10 +19,11 @@ private def empty := ModulePriorities.collecting []
 private def graph : ModulePriorities := Id.run do
   let mut g := empty.record base #[]
   g := g.record (key `Short) #[base]
-  g := g.record (chain 0) #[base]
-  for i in [:Task.Priority.max] do
-    g := g.record (chain (i + 1)) #[chain i]
-  g := g.record (key `Root) #[key `Short, chain Task.Priority.max]
+  let mut previous := base
+  for i in [:longestPath - 1] do
+    g := g.record (chain i) #[previous]
+    previous := chain i
+  g := g.record (key `Root) #[key `Short, previous]
   g := g.record (key `Base) #[]
   for i in [:Task.Priority.max] do
     g := g.record (key (.num `Wide i)) #[key `Base]
@@ -30,6 +32,7 @@ private def graph : ModulePriorities := Id.run do
 #guard graph.priority base == Task.Priority.default
 #guard graph.finish.priority base == Task.Priority.max - 1
 #guard graph.finish.priority (chain 0) > graph.finish.priority (key `Base)
+#guard graph.finish.priority (key `Short) > graph.finish.priority (key `Root)
 #guard graph.finish.priority (key `Root) == Task.Priority.default
 
 private def late := graph.finish.record (key `Late) #[key `Root]

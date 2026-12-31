@@ -9,6 +9,7 @@ prelude
 public import Lake.Config.Cache
 public import Lake.Config.Context
 public import Lake.Build.Job.Basic
+import Init.Data.Nat.Sqrt.Basic
 import Std.Data.HashMap.AdditionalOperations
 
 open System
@@ -111,9 +112,11 @@ public def ModulePriorities.finish (self : ModulePriorities) : ModulePriorities 
     for dep in imports do
       depths := depths.insert dep (max depth (depths.getD dep 0))
       longest := max longest depth
-  -- Reserve the highest pool priority for starting elaboration after setup.
-  let span := Task.Priority.max - 1 - Task.Priority.default
-  return .ready <| depths.map fun _ depth => Task.Priority.default + depth * span / longest
+  -- Square roots give short chains finer priority differences. Dividing by
+  -- longest + 1 keeps the highest pool priority available for elaboration.
+  let bands := Task.Priority.max - Task.Priority.default
+  return .ready <| depths.map fun _ depth =>
+    Task.Priority.default + Nat.sqrt (depth * bands * bands / (longest + 1))
 
 public def ModulePriorities.priority (self : ModulePriorities) (key : BuildKey) : Task.Priority :=
   match self with
