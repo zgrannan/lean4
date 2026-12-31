@@ -12,6 +12,7 @@ import Lake.Build.Actions
 import Lake.Build.Job.Monad
 import Lake.Build.Index
 import Init.Omega
+import Init.System.Platform
 
 /-! # Build Runner
 
@@ -462,11 +463,10 @@ public def Workspace.runBuild
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let bctx ← mkBuildContext ws cfg jobs cancelTk?
   let job ← if ← useSharedBuild then
-    let priorities ← IO.mkRef (ModulePriorities.collecting [])
-    startBuild {bctx with modulePriorities? := some priorities} do
+    let schedule ← SharedBuildSchedule.create (Platform.Internal.getHardwareConcurrency ()).toNat
+    startBuild {bctx with sharedSchedule? := some schedule} do
       let job ← build
-      -- Keep the default priority available to ready jobs while computing the ranks.
-      priorities.set (← priorities.get).finish
+      schedule.finish
       return job
   else
     startBuild bctx build

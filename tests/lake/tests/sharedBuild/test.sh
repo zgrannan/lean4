@@ -4,10 +4,16 @@ cd "$(dirname "$0")"
 source ../common.sh
 [[ $UNAME == Linux ]] || exit 0
 
-lean Priority.lean
-
 project=$(mktemp -d)
 trap 'rm -rf "$project"' EXIT
+lean --run Priority.lean "$project" 2>&1 | tee "$project/ordinary.log"
+grep -Fq -- "lean Worker.lean --setup $project/short.json" "$project/ordinary.log"
+grep -Fq -- "lean -j2 Worker.lean --setup $project/override.json" "$project/ordinary.log"
+lean --shared-build lean --run Priority.lean "$project" 2>&1 | tee "$project/worker.log"
+grep -Fq -- "lean --shared-worker Worker.lean --setup $project/base.json" "$project/worker.log"
+grep -Fq -- "lean --shared-worker -j1 Worker.lean --setup $project/short.json" "$project/worker.log"
+grep -Fq -- "lean --shared-worker -j1 -j2 Worker.lean --setup $project/override.json" "$project/worker.log"
+grep -Fq -- "lean --shared-worker Worker.lean --setup $project/idle.json" "$project/worker.log"
 cp -r lakefile.lean plugin Shared "$project"
 cd "$project"
 export LAKE_ARTIFACT_CACHE=false
