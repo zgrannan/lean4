@@ -3755,10 +3755,16 @@ LEAN_EXPORT lean_obj_res lean_st_ref_put_mt(b_lean_obj_arg, lean_obj_arg);
 LEAN_EXPORT lean_obj_res lean_st_ref_take_mt(b_lean_obj_arg);
 LEAN_EXPORT lean_obj_res lean_st_ref_swap_mt(b_lean_obj_arg, lean_obj_arg);
 
+static inline b_lean_obj_res lean_st_ref_load_st(b_lean_obj_arg ref) {
+    lean_object * val = lean_to_ref(ref)->m_value;
+    if (LEAN_UNLIKELY(val == NULL))
+        lean_internal_panic("null reference read");
+    return val;
+}
+
 static inline lean_obj_res lean_st_ref_get(b_lean_obj_arg ref) {
     if (LEAN_LIKELY(lean_is_st(ref))) {
-        lean_object * val = lean_to_ref(ref)->m_value;
-        assert(val != NULL);
+        lean_object * val = lean_st_ref_load_st(ref);
         lean_inc(val);
         return val;
     } else {
@@ -3768,8 +3774,7 @@ static inline lean_obj_res lean_st_ref_get(b_lean_obj_arg ref) {
 
 static inline lean_obj_res lean_st_ref_get_field(b_lean_obj_arg ref, uint32_t idx) {
     if (LEAN_LIKELY(lean_is_st(ref))) {
-        lean_object * val = lean_to_ref(ref)->m_value;
-        assert(val != NULL);
+        lean_object * val = lean_st_ref_load_st(ref);
         lean_object * result = lean_ctor_get(val, idx);
         lean_inc(result);
         return result;
@@ -3780,7 +3785,9 @@ static inline lean_obj_res lean_st_ref_get_field(b_lean_obj_arg ref, uint32_t id
 
 static inline lean_obj_res lean_st_ref_put(b_lean_obj_arg ref, lean_obj_arg a) {
     if (LEAN_LIKELY(lean_is_st(ref))) {
-        assert(lean_to_ref(ref)->m_value == NULL);
+        lean_object * old_a = lean_to_ref(ref)->m_value;
+        if (LEAN_UNLIKELY(old_a != NULL))
+            lean_dec(old_a);
         lean_to_ref(ref)->m_value = a;
         return lean_box(0);
     } else {
@@ -3790,8 +3797,7 @@ static inline lean_obj_res lean_st_ref_put(b_lean_obj_arg ref, lean_obj_arg a) {
 
 static inline lean_obj_res lean_st_ref_take(b_lean_obj_arg ref) {
     if (LEAN_LIKELY(lean_is_st(ref))) {
-        lean_object * val = lean_to_ref(ref)->m_value;
-        assert(val != NULL);
+        lean_object * val = lean_st_ref_load_st(ref);
         lean_to_ref(ref)->m_value = NULL;
         return val;
     } else {
@@ -3801,8 +3807,7 @@ static inline lean_obj_res lean_st_ref_take(b_lean_obj_arg ref) {
 
 static inline lean_obj_res lean_st_ref_swap(b_lean_obj_arg ref, lean_obj_arg a) {
     if (LEAN_LIKELY(lean_is_st(ref))) {
-        lean_object * old_a = lean_to_ref(ref)->m_value;
-        assert(old_a != NULL);
+        lean_object * old_a = lean_st_ref_load_st(ref);
         lean_to_ref(ref)->m_value = a;
         return old_a;
     } else {
