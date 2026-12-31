@@ -3,11 +3,11 @@ Check that resolving a promise wakes all readers of its result and of tasks that
 Readers of a second promise must keep waiting, including a task that receives a cancellation request.
 -/
 
-private def waitEither (a b : Task (Option Nat)) : BaseIO (Task (Option Nat)) := do
+private def startReader (read : BaseIO α) (prio := Task.Priority.default) : BaseIO (Task α) := do
   let started ← IO.Promise.new (α := Unit)
-  let reader ← BaseIO.asTask (prio := .dedicated) do
+  let reader ← BaseIO.asTask (prio := prio) do
     started.resolve ()
-    IO.waitAny [a, b]
+    read
   discard <| IO.wait started.result?
   return reader
 
@@ -15,6 +15,14 @@ private def checkResult (reader : Task (Option Nat)) (expected : Nat) : IO Unit 
   let actual := reader.get
   unless actual == some expected do
     throw <| IO.userError s!"expected {expected}, got {actual}"
+
+private def checkLateEnqueue (n : Nat) : IO Unit := do
+  let value ← IO.Promise.new (α := Nat)
+  let reader ← startReader (IO.wait value.result?)
+  -- The writer can reach the queue just before or just after the reader blocks.
+  let writer ← BaseIO.asTask (value.resolve n)
+  IO.wait writer
+  checkResult reader n
 
 private def runRound (n : Nat) : IO Unit := do
   let p ← IO.Promise.new (α := Nat)
@@ -24,8 +32,8 @@ private def runRound (n : Nat) : IO Unit := do
   let second := q.result?
   let mapped := first.map (Option.map Nat.succ)
   let bound := first.bind (sync := true) fun _ => second
-  let either ← waitEither second onlyAny.result?
-  let eitherMapped ← waitEither second mapped
+  let either ← startReader (IO.waitAny [second, onlyAny.result?]) .dedicated
+  let eitherMapped ← startReader (IO.waitAny [second, mapped]) .dedicated
   let reader₁ ← BaseIO.asTask (IO.wait first)
   let reader₂ ← BaseIO.asTask (IO.wait first)
   let mappedReader ← BaseIO.asTask (IO.wait mapped)
@@ -56,4 +64,5 @@ private def runRound (n : Nat) : IO Unit := do
 def main : IO Unit := do
   let rounds := 32
   for n in [:rounds] do
+    checkLateEnqueue n
     runRound n

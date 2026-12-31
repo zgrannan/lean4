@@ -981,6 +981,13 @@ class task_manager {
         return result;
     }
 
+    void wake_or_spawn_worker() {
+        if (m_idle_std_workers)
+            m_queue_cv.notify_one();
+        else
+            spawn_worker();
+    }
+
     void enqueue_core(unique_lock<mutex> & lock, lean_task_object * t) {
         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
         lean_assert(imp);
@@ -997,10 +1004,8 @@ class task_manager {
             m_max_prio = prio;
         m_queues[prio].push_back(t);
         m_queues_size++;
-        if (!m_idle_std_workers && m_std_workers.size() - m_exited_std_workers < m_max_std_workers)
-            spawn_worker();
-        else
-            m_queue_cv.notify_one();
+        if (m_idle_std_workers || m_std_workers.size() - m_exited_std_workers < m_max_std_workers)
+            wake_or_spawn_worker();
     }
 
     void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
@@ -1255,10 +1260,9 @@ public:
         }
         if (in_pool) {
             m_max_std_workers++;
-            if (m_idle_std_workers == 0)
-                spawn_worker();
-            else
-                m_queue_cv.notify_one();
+            // Later enqueues observe the raised limit under the same mutex.
+            if (m_queues_size != 0)
+                wake_or_spawn_worker();
         }
         bool worker = g_current_task_object != nullptr;
         if (worker) m_num_waiting_workers++;
