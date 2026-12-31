@@ -125,10 +125,9 @@ public:
 
 using replace_cache = replace_cache_core<true>;
 
-// A single top-down replacement keeps every visited result alive. A sibling sits in a
-// local variable until update_* either reuses its parent or transfers it to a new one.
-// In both cases the result retains all visited children. Traversals that discard children
-// (e.g. beta reduction after instantiating metavariables) must use the owning cache.
+// The input keeps unchanged subterms alive. A changed child lives in a local variable
+// until its new parent takes ownership. Traversals that discard children (e.g. beta
+// reduction after instantiating metavariables) must use the owning cache.
 using borrowed_replace_cache = replace_cache_core<false>;
 
 // The `expr(r, true)` constructor internally calls the generic `inc(r)`.
@@ -167,69 +166,82 @@ class replace_rec_fn {
     S         m_skip;
     bool      m_use_cache;
 
-    /* If `shared` is true, the lookup for `(e.raw(), offset)` missed. Since then, recursive
-       calls could only have added keys for strict subterms of `e`. Expressions are acyclic,
-       so none of these can be `e` itself. We can use `insert_new` without a second lookup. */
-    // The recursive calls return one owned pointer. Rewrap it in an expr before visiting a sibling.
-    lean_obj_res save_result(expr const & e, unsigned offset, expr r, bool shared) {
-        if (shared)
-            m_cache.insert_new(e.raw(), offset, r);
-        return r.steal();
-    }
-
     static expr const * reuse(expr const & e, bool skip) { return skip ? &e : nullptr; }
     static expr const * reuse(expr const &, expr const * r) { return r; }
 
-    LEAN_ALWAYS_INLINE expr apply(expr const & e, unsigned offset) {
-        if (expr const * r = reuse(e, m_skip(e, offset)))
-            return retain_expr(r->raw());
-        return expr(apply_core(e, offset));
+    // A recursive call returns nullptr for an unchanged node or one owned reference.
+    static lean_obj_res retain_if_changed(expr const & e, b_obj_arg r) {
+        if (e.raw() == r) return nullptr;
+        lean_inc_ref(r);
+        return r;
+    }
+
+    static expr materialize(optional<expr> & change, expr const & original) {
+        return change ? std::move(*change) : retain_expr(original.raw());
+    }
+
+    LEAN_ALWAYS_INLINE optional<expr> apply(expr const & e, unsigned offset) {
+        expr const * shortcut = reuse(e, m_skip(e, offset));
+        lean_obj_res r = shortcut ? retain_if_changed(e, shortcut->raw()) : apply_core(e, offset);
+        return r ? some_expr(expr(r)) : none_expr();
     }
 
     lean_obj_res apply_core(expr const & e, unsigned offset) {
         bool shared = false;
         if (m_use_cache && (track_binders ? !is_likely_unshared(e) : is_shared(e))) {
-            if (lean_object * r = m_cache.find(e.raw(), offset)) {
-                lean_inc_ref(r);
-                return r;
-            }
+            if (lean_object * r = m_cache.find(e.raw(), offset))
+                return retain_if_changed(e, r);
             shared = true;
         }
         return visit(e, offset, shared);
     }
 
-    lean_obj_res visit(expr const & e, unsigned offset, bool shared) {
-        if (optional<expr> r = m_f(e, offset)) {
-            return save_result(e, offset, std::move(*r), shared);
-        } else {
-            switch (e.kind()) {
-            case expr_kind::Const: case expr_kind::Sort:
-            case expr_kind::BVar:  case expr_kind::Lit:
-            case expr_kind::MVar:  case expr_kind::FVar:
-                return save_result(e, offset, retain_expr(e.raw()), shared);
-            case expr_kind::MData:
-                return save_result(e, offset, update_mdata(e, apply(mdata_expr(e), offset)), shared);
-            case expr_kind::Proj:
-                return save_result(e, offset, update_proj(e, apply(proj_expr(e), offset)), shared);
-            case expr_kind::App: {
-                expr new_f = apply(app_fn(e), offset);
-                expr new_a = apply(app_arg(e), offset);
-                return save_result(e, offset, update_app(e, std::move(new_f), std::move(new_a)), shared);
-            }
-            case expr_kind::Pi: case expr_kind::Lambda: {
-                expr new_d = apply(binding_domain(e), offset);
-                expr new_b = apply(binding_body(e), offset + binder_step);
-                return save_result(e, offset, update_binding(e, std::move(new_d), std::move(new_b)), shared);
-            }
-            case expr_kind::Let: {
-                expr new_t = apply(let_type(e), offset);
-                expr new_v = apply(let_value(e), offset);
-                expr new_b = apply(let_body(e), offset + binder_step);
-                return save_result(e, offset, update_let(e, std::move(new_t), std::move(new_v), std::move(new_b)), shared);
-            }
-            }
-            lean_unreachable();
+    LEAN_ALWAYS_INLINE optional<expr> visit_children(expr const & e, unsigned offset) {
+        switch (e.kind()) {
+        case expr_kind::Const: case expr_kind::Sort:
+        case expr_kind::BVar:  case expr_kind::Lit:
+        case expr_kind::MVar:  case expr_kind::FVar:
+            return none_expr();
+        case expr_kind::MData:
+            if (auto child = apply(mdata_expr(e), offset))
+                return update_mdata(e, std::move(*child));
+            return none_expr();
+        case expr_kind::Proj:
+            if (auto child = apply(proj_expr(e), offset))
+                return update_proj(e, std::move(*child));
+            return none_expr();
+        case expr_kind::App: {
+            auto fn = apply(app_fn(e), offset);
+            auto arg = apply(app_arg(e), offset);
+            if (!fn && !arg) return none_expr();
+            return update_app(e, materialize(fn, app_fn(e)), materialize(arg, app_arg(e)));
         }
+        case expr_kind::Pi: case expr_kind::Lambda: {
+            auto domain = apply(binding_domain(e), offset);
+            auto body = apply(binding_body(e), offset + binder_step);
+            if (!domain && !body) return none_expr();
+            return update_binding(e, materialize(domain, binding_domain(e)), materialize(body, binding_body(e)));
+        }
+        case expr_kind::Let: {
+            auto type = apply(let_type(e), offset);
+            auto value = apply(let_value(e), offset);
+            auto body = apply(let_body(e), offset + binder_step);
+            if (!type && !value && !body) return none_expr();
+            return update_let(e, materialize(type, let_type(e)), materialize(value, let_value(e)),
+                              materialize(body, let_body(e)));
+        }
+        }
+        lean_unreachable();
+    }
+
+    lean_obj_res visit(expr const & e, unsigned offset, bool shared) {
+        optional<expr> r = m_f(e, offset);
+        if (!r) r = visit_children(e, offset);
+        // The cache missed before visiting the children. Only strict subterms could
+        // have been inserted since then, and unchanged shared nodes need an entry too.
+        if (shared)
+            m_cache.insert_new(e.raw(), offset, r ? *r : e);
+        return r && !is_eqp(*r, e) ? r->steal() : nullptr;
     }
 public:
     replace_rec_fn(F const & f, S const & skip, bool use_cache):m_f(f), m_skip(skip), m_use_cache(use_cache) {}
@@ -240,7 +252,9 @@ public:
         // The root can only occur once in its own traversal.
         if (expr const * r = reuse(e, m_skip(e, 0)))
             return retain_expr(r->raw());
-        return expr(visit(e, 0, false));
+        if (lean_obj_res r = visit(e, 0, false))
+            return expr(r);
+        return retain_expr(e.raw());
     }
 };
 

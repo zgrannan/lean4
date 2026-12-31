@@ -32,6 +32,29 @@ run_meta do
   let atLevel := fun u => wrap (mkApp (mkConst `f [u]) (mkSort u))
   checkResult ((atLevel (.param `u)).instantiateLevelParams [`u] [1]) (atLevel 1)
 
+run_meta do
+  let x := mkFVar ⟨`x⟩
+  let untouched := mkApp (mkConst ``Nat.succ) (mkFVar ⟨`y⟩)
+  let build (arg : Expr) :=
+    let shared := mkApp untouched arg
+    let body := mkApp (mkApp shared untouched) (mkApp untouched shared)
+    mkLambda `a .default untouched (mkForall `b .implicit untouched body)
+  let input := build x
+  let abstracted := build (mkBVar 2)
+  let replaced := input.replace fun e =>
+    if e == x then some (mkBVar 2) else if e == untouched then some e else none
+  for (result, expected) in [(input.abstract #[x], abstracted), (replaced, abstracted),
+                             (abstracted.instantiate1 x, input)] do
+    unless Expr.equal result expected do
+      throwError "incorrect substitution under two binders"
+    let body := result.bindingBody!.bindingBody!
+    unless unsafe ptrEq body.appFn!.appFn! body.appArg!.appArg! do
+      throwError "duplicated a changed subterm"
+    for e in [result.bindingDomain!, result.bindingBody!.bindingDomain!,
+              body.appFn!.appArg!, body.appArg!.appFn!] do
+      unless unsafe ptrEq e untouched do
+        throwError "rebuilt an unchanged sibling"
+
 -- Inferring the recursor's implicit index rebuilds the enclosing binders.
 -- The strict implicit and instance parameters must keep their annotations.
 private inductive Indexed (α : Type u) ⦃x : α⦄ [inst : Inhabited α] : Nat → Type u where
