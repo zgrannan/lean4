@@ -25,7 +25,7 @@ Author: Leonardo de Moura
 #include "runtime/buffer.h"
 #include "runtime/io.h"
 #include "runtime/uv/event_loop.h"
-#include "runtime/hash.h"
+#include "util/alloc.h"
 
 #if defined(__GLIBC__) || defined(__APPLE__)
     #define LEAN_SUPPORTS_BACKTRACE 1
@@ -940,6 +940,11 @@ struct scoped_current_task_object : flet<lean_task_object *> {
 };
 
 class task_manager {
+    struct waiters {
+        condition_variable m_cv;
+        unsigned m_count{0};
+    };
+
     mutex                                         m_mutex;
     std::vector<std::unique_ptr<lthread>>         m_std_workers;
     unsigned                                      m_idle_std_workers{0};
@@ -953,7 +958,9 @@ class task_manager {
     unsigned                                      m_queues_size{0};
     unsigned                                      m_max_prio{0};
     condition_variable                            m_queue_cv;
-    condition_variable                            m_task_finished_cv;
+    unordered_map<lean_task_object *, waiters>    m_task_waiters;
+    condition_variable                            m_wait_any_cv;
+    unsigned                                      m_num_wait_any{0};
     condition_variable                            m_dedicated_finished_cv;
     bool                                          m_shutting_down{false};
 
@@ -1119,18 +1126,19 @@ class task_manager {
 
     void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
         mark_mt(v);
-        /* Extract everything from `t` before setting m_value.  Once m_value
-           is set, lock-free readers (lean_task_get) can observe the result,
-           drop their last ref, and free `t` — so `t` must not be accessed
-           after the store.  This is safe because handle_finished only uses
-           `imp`, never `t`. */
+        // A lock-free reader can drop the last reference to `t` as soon as we publish m_value.
+        // Read everything we need from `t` before the store.
         lean_task_imp * imp = t->m_imp;
+        auto it = m_task_waiters.find(t);
         t->m_imp   = nullptr;
         t->m_value = v;
-        /* `t` may be freed at any point after this line. */
+        // A synchronous continuation in handle_finished can release the lock and invalidate the iterator.
+        if (it != m_task_waiters.end())
+            it->second.m_cv.notify_all();
+        if (m_num_wait_any != 0)
+            m_wait_any_cv.notify_all();
         handle_finished(lock, imp);
         free_task_imp(imp);
-        m_task_finished_cv.notify_all();
     }
 
     void handle_finished(unique_lock<mutex> & lock, lean_task_imp * imp) {
@@ -1254,7 +1262,12 @@ public:
         }
         bool worker = g_current_task_object != nullptr;
         if (worker) m_num_waiting_workers++;
-        m_task_finished_cv.wait(lock, [&]() { return t->m_value != nullptr; });
+        // Each caller keeps `t` alive. A reference to the entry survives rehashing during the wait.
+        waiters & entry = m_task_waiters[t];
+        entry.m_count++;
+        entry.m_cv.wait(lock, [&]() { return t->m_value != nullptr; });
+        if (--entry.m_count == 0)
+            m_task_waiters.erase(t);
         if (worker) m_num_waiting_workers--;
         if (in_pool) {
             m_max_std_workers--;
@@ -1269,12 +1282,14 @@ public:
         bool worker = g_current_task_object != nullptr
             && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio != LEAN_SYNC_PRIO;
         if (worker) m_num_waiting_workers++;
+        m_num_wait_any++;
         while (true) {
             if (object * t = wait_any_check(task_list)) {
+                m_num_wait_any--;
                 if (worker) m_num_waiting_workers--;
                 return t;
             }
-            m_task_finished_cv.wait(lock);
+            m_wait_any_cv.wait(lock);
         }
     }
 
