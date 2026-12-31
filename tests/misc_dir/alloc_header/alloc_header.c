@@ -24,6 +24,7 @@ static int check_ctor(unsigned tag, unsigned fields, unsigned bytes) {
 #ifdef LEAN_MIMALLOC
     unsigned aligned = lean_align(size, LEAN_OBJECT_SIZE_DELTA);
     CHECK(lean_small_object_size(o) == aligned);
+    CHECK(mi_usable_size(o) >= aligned);
     for (unsigned i = size; i < aligned; ++i)
         CHECK(((unsigned char *)o)[i] == 0);
 #else
@@ -65,11 +66,16 @@ int main(void) {
     for (unsigned bytes = 0; bytes <= LEAN_MAX_CTOR_SCALARS_SIZE; ++bytes)
         CHECK(check_ctor(2, 2, bytes) == 0);
 #ifdef LEAN_MIMALLOC
+    const unsigned max_small_fields = (MI_SMALL_SIZE_MAX - sizeof(lean_ctor_object)) / sizeof(void *);
+    for (unsigned fields = 0; fields <= max_small_fields; ++fields)
+        CHECK(check_ctor(LeanMaxCtorTag, fields, 0) == 0);
+    CHECK(check_ctor(LeanMaxCtorTag, max_small_fields, 1) == 0);
     for (unsigned n = LEAN_OBJECT_SIZE_DELTA; n <= MI_SMALL_SIZE_MAX; n += LEAN_OBJECT_SIZE_DELTA) {
         size_t before = heartbeats();
         lean_object *o = lean_alloc_small_object_core(n);
         CHECK(heartbeats() == before + 1);
         CHECK(lean_small_object_size(o) == n);
+        CHECK(mi_usable_size(o) >= n);
         lean_free_small_object(o);
     }
 #endif
