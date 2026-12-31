@@ -117,6 +117,7 @@ jobs:
         run: |
           source script/pcg_pgo_flags.sh
           ldflags="-Wl,--as-needed -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed"
+          pgo_use_extra="${{ matrix.march }}"
           bolt_flags=()
           if [ "$BOLT_MODE" != none ]; then
             shared_flags=("-Wl,--emit-relocs")
@@ -124,13 +125,15 @@ jobs:
               # AArch64 branches to relocated code must stay within ±128 MiB.
               # LLD places read-only data before code and --no-huge-pages limits padding.
               shared_flags+=(-B/usr/lib/llvm-19/bin/ -fuse-ld=lld)
+              # Let GCC optimize untrained functions for size to leave room for BOLT's relocated code.
+              pgo_use_extra+=" -fno-profile-partial-training"
             fi
             bolt_flags=("-DLEANSHARED_LINKER_FLAGS=${shared_flags[*]}")
           fi
           case "$PGO_MODE" in
             instrument) flags=$(pgo_flags generate "$GCDA" "${{ matrix.march }}")
                         ldflags="$ldflags -fprofile-generate" ;;
-            use)        flags=$(pgo_flags use "$GCDA" "${{ matrix.march }}") ;;
+            use)        flags=$(pgo_flags use "$GCDA" "$pgo_use_extra") ;;
             plain)      flags="-fno-reorder-blocks-and-partition ${{ matrix.march }}" ;;
           esac
           cmake -S . -B build \
