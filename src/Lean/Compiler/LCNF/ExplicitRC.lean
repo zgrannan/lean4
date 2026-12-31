@@ -264,7 +264,7 @@ def withCtorAlt (discr : FVarId) (c : CtorInfo) (x : RcM α) : RcM α := do
             let isPossibleRef := c.isRef
             let isDefiniteRef := c.isRef
             ctx.varMap.insert discr
-              { info with isPossibleRef, isDefiniteRef, idx := ctx.idx + 1, ctorInfo := some c }
+              { info with isPossibleRef, isDefiniteRef, idx := ctx.idx, ctorInfo := some c }
           | none => ctx.varMap
         idx := ctx.idx + 1
       }) do x
