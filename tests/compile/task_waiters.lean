@@ -1,3 +1,5 @@
+module
+
 /-!
 Check that resolving a promise wakes all readers of its result and of tasks that depend on it.
 Readers of a second promise must keep waiting, including a task that receives a cancellation request.
@@ -61,7 +63,7 @@ private def runRound (n : Nat) : IO Unit := do
   unless (← IO.wait canceled) == (some (n + 2), true) do
     throw <| IO.userError "reader lost its result or its cancellation request"
 
-def main : IO Unit := do
+public def main : IO Unit := do
   let rounds := 32
   for n in [:rounds] do
     checkLateEnqueue n

@@ -1,6 +1,7 @@
 module
 
 import Lake.Build.Context
+public meta import Lake.Build.Context
 
 /-! Test shared-build priorities before, during and after import discovery. -/
 
