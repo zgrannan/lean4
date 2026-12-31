@@ -27,7 +27,26 @@ def check (r : IO.Ref Data) (n : Nat) : IO Unit := do
   r.set ⟨#[], 0⟩
   unless xs == #[n, n + 1] && m == n + 2 do throw <| IO.userError "invalid field"
 
+private def checkContention : IO Unit := do
+  let r ← IO.mkRef (Data.mk #[0] 0)
+  let start ← IO.Promise.new (α := Unit)
+  let rounds := 1000
+  let writers ← (List.range 2).mapM fun _ => IO.asTask (prio := .dedicated) do
+    discard <| IO.wait start.result?
+    for _ in [:rounds] do
+      let snapshot ← r.get
+      let xs ← readArray r
+      r.modify fun s => ⟨#[s.n + 1], s.n + 1⟩
+      unless snapshot.xs == #[snapshot.n] && xs[0]! ≥ snapshot.n do
+        throw <| IO.userError "inconsistent reference snapshot"
+  start.resolve ()
+  for writer in writers do
+    IO.ofExcept (← IO.wait writer)
+  unless (← readNat r) == writers.length * rounds do
+    throw <| IO.userError "lost concurrent update"
+
 public def main : IO Unit := do
+  checkContention
   let state ← IO.mkRef (Outer.mk ⟨#[2^100], 2^90⟩ 7)
   let old ← nested state
   let b ← byte state

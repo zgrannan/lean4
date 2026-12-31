@@ -1525,22 +1525,29 @@ static inline atomic<object*> * mt_ref_val_addr(object * o) {
     return reinterpret_cast<atomic<object*> *>(&(lean_to_ref(o)->m_value));
 }
 
+static inline object * take_ref(atomic<object *> * val_addr) {
+    while (true) {
+        if (object * val = val_addr->exchange(nullptr))
+            return val;
+        // A non-null relaxed load only indicates that the next exchange might succeed.
+        do {
+            this_thread::yield();
+        } while (val_addr->load(memory_order_relaxed) == nullptr);
+    }
+}
+
 template<typename Project>
 static inline obj_res ref_get(b_obj_arg ref, Project project) {
     atomic<object *> * val_addr = mt_ref_val_addr(ref);
-    while (true) {
-        // Retain the result while the ref's ownership token keeps the whole value alive.
-        // A concurrent writer could release the last reference as soon as we put it back.
-        object * val = val_addr->exchange(nullptr);
-        if (val != nullptr) {
-            object * result = project(val);
-            inc(result);
-            object * tmp = val_addr->exchange(val);
-            lean_assert(tmp == nullptr);
-            (void)tmp;
-            return result;
-        }
-    }
+    object * val = take_ref(val_addr);
+    // Retain the result while the ref's ownership token keeps the whole value alive.
+    // A concurrent writer could release the last reference as soon as we put it back.
+    object * result = project(val);
+    inc(result);
+    object * tmp = val_addr->exchange(val);
+    lean_assert(tmp == nullptr);
+    (void)tmp;
+    return result;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_st_ref_get_mt(b_obj_arg ref) {
@@ -1552,12 +1559,7 @@ extern "C" LEAN_EXPORT obj_res lean_st_ref_get_field_mt(b_obj_arg ref, uint32_t 
 }
 
 extern "C" LEAN_EXPORT obj_res lean_st_ref_take_mt(b_obj_arg ref) {
-    atomic<object *> * val_addr = mt_ref_val_addr(ref);
-    while (true) {
-        object * val = val_addr->exchange(nullptr);
-        if (val != nullptr)
-            return val;
-    }
+    return take_ref(mt_ref_val_addr(ref));
 }
 
 static_assert(sizeof(atomic<unsigned short>) == sizeof(unsigned short), "`atomic<unsigned short>` and `unsigned short` must have the same size"); // NOLINT
