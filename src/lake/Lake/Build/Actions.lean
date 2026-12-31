@@ -26,6 +26,9 @@ open Lean hiding SearchPath
 
 namespace Lake
 
+public def useSharedBuild : BaseIO Bool := do
+  return Platform.isLinux && (← IO.getEnv "LEAN_SHARED_BUILD").isSome
+
 public def compileLeanIR
   (setupFile irFile cFile : FilePath)
   (leanPath : SearchPath := [])
@@ -67,7 +70,7 @@ public def compileLeanModule
   IO.FS.writeFile setupFile (toJson setup).compress
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
-  if Platform.isLinux && (← IO.getEnv "LEAN_SHARED_BUILD").isSome then
+  if ← useSharedBuild then
     args := args.insertIdx 0 "--shared-worker"
   withLogErrorPos do
   let out ← rawProc {

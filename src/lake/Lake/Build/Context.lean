@@ -9,6 +9,7 @@ prelude
 public import Lake.Config.Cache
 public import Lake.Config.Context
 public import Lake.Build.Job.Basic
+import Std.Data.HashMap.AdditionalOperations
 
 open System
 namespace Lake
@@ -88,11 +89,43 @@ public def JobQueue := IO.Ref (Array OpaqueJob)
 @[inline] public def mkJobQueue : BaseIO JobQueue :=
   IO.mkRef #[]
 
+/-- Shared builds collect direct imports until the initial target fetch returns. -/
+public inductive ModulePriorities
+| collecting (edges : List (BuildKey × Array BuildKey))
+| ready (priorities : Std.HashMap BuildKey Task.Priority)
+
+public def ModulePriorities.record (self : ModulePriorities) (key : BuildKey)
+    (imports : Array BuildKey) : ModulePriorities :=
+  match self with
+  | .collecting edges => .collecting ((key, imports) :: edges)
+  | .ready _ => self
+
+/-- Favor imports with the longest remaining chain of dependent modules. -/
+public def ModulePriorities.finish (self : ModulePriorities) : ModulePriorities := Id.run do
+  let .collecting edges := self | return self
+  let mut depths : Std.HashMap BuildKey Nat := {}
+  let mut longest := 0
+  -- Lake fetches imports first. Prepending each importer puts it before all its imports.
+  for (key, imports) in edges do
+    let depth := depths.getD key 0 + 1
+    for dep in imports do
+      depths := depths.insert dep (max depth (depths.getD dep 0))
+      longest := max longest depth
+  -- Reserve the highest pool priority for starting elaboration after setup.
+  let span := Task.Priority.max - 1 - Task.Priority.default
+  return .ready <| depths.map fun _ depth => Task.Priority.default + depth * span / longest
+
+public def ModulePriorities.priority (self : ModulePriorities) (key : BuildKey) : Task.Priority :=
+  match self with
+  | .collecting _ => Task.Priority.default
+  | .ready priorities => priorities.getD key Task.Priority.default
+
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
   leanIncludeDirs : Array (Option (FilePath × BuildTrace))
   registeredJobs : JobQueue
+  modulePriorities? : Option (IO.Ref ModulePriorities) := none
   /--
   Input-to-output(s) map for hashes of the tracked package's artifacts.
   If `none`, tracking outputs is disabled for this build.

@@ -772,7 +772,11 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     mod.transImports.fetch else mod.precompileImports.fetch
   -- Both import info and precompiled imports depend on input and repeat its errors.
   -- Waiting on it first prints its errors once and skips the erroring dependents.
-  discard inputJob.await
+  let input ← inputJob.await
+  let priorities? := (← getBuildContext).modulePriorities?
+  if let some priorities := priorities? then
+    let imports := input.imports.filterMap fun imp => imp.module?.map (·.key)
+    priorities.modify (·.record mod.key imports)
   let precompileImports ←
     try
       precompileImports.await
@@ -802,7 +806,10 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   impLibsJob.bindM (sync := true) fun impLibs => do
   externLibsJob.bindM (sync := true) fun externLibs => do
   dynlibsJob.bindM (sync := true) fun dynlibs => do
-  pluginsJob.mapM fun plugins => do
+  let prio ← match priorities? with
+    | some priorities => (·.priority mod.key) <$> priorities.get
+    | none => pure Task.Priority.default
+  pluginsJob.mapM (prio := prio) fun plugins => do
     let libTrace ← takeTrace
     let trace := BuildTrace.nil "deps"
     let depTrace := trace.mix extraDepJob.getTrace |>.mix info.trace
@@ -1311,7 +1318,9 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   -/
   withRegisterJob mod.name.toString do
   let presetupJob ← mod.presetup.fetch
-  presetupJob.mapM fun presetup => do
+  let prio := if (← getBuildContext).modulePriorities?.isSome then
+    Task.Priority.max else Task.Priority.default
+  presetupJob.mapM (prio := prio) fun presetup => do
     setTrace presetup.trace
     let arts ← fetchCore presetup
     let arts ← adjustMTime arts mod.traceFile

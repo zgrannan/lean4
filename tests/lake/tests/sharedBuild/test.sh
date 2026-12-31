@@ -4,6 +4,8 @@ cd "$(dirname "$0")"
 source ../common.sh
 [[ $UNAME == Linux ]] || exit 0
 
+lean Priority.lean
+
 project=$(mktemp -d)
 trap 'rm -rf "$project"' EXIT
 cp -r lakefile.lean plugin Shared "$project"
@@ -26,17 +28,18 @@ for mode in ordinary shared; do
   if [[ $mode == shared ]]; then
     grep -Eq 'shared Lean: [1-9][0-9]* workers, [1-9][0-9]* reused imports, [1-9][0-9]* with plugins' output
   fi
-  reject 'Type mismatch' "${command[@]}" +Shared.Invalid
+  reject 'Type mismatch' "${command[@]}" +Shared.Dependent
+  test_exp ! -e .lake/build/lib/lean/Shared/Dependent.olean
   reject 'Unknown identifier `Lean.Environment`' "${command[@]}" +Shared.Invisible
   reject 'Lean exited with code 3' "${command[@]}" +Shared.Exit
-  "${command[@]}" +Shared.Proof
+  "${command[@]}" +Shared.Proof +Shared.Result
   if [[ $mode == ordinary ]]; then
-    sha256sum .lake/build/lib/lean/Shared/Proof.{olean,olean.server,olean.private,ilean,ir,ir.sig} \
-      .lake/build/ir/Shared/Proof.c > checksums
+    sha256sum .lake/build/lib/lean/Shared/{Proof,Commute,Result}.{olean,olean.server,olean.private,ilean,ir,ir.sig} \
+      .lake/build/ir/Shared/{Proof,Commute,Result}.c > checksums
     "$LAKE" -Kci=true clean sharedBuild
   else
     sha256sum --check checksums
-    "$LAKE" -Kci=true --no-build build +Shared.Proof
+    "$LAKE" -Kci=true --no-build build +Shared.Proof +Shared.Result
   fi
 done
 

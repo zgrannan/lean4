@@ -8,6 +8,7 @@ module
 prelude
 public import Lake.Config.Workspace
 import Lake.Config.Monad
+import Lake.Build.Actions
 import Lake.Build.Job.Monad
 import Lake.Build.Index
 import Init.Omega
@@ -460,7 +461,15 @@ public def Workspace.runBuild
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let bctx ← mkBuildContext ws cfg jobs cancelTk?
-  let job ← startBuild bctx build
+  let job ← if ← useSharedBuild then
+    let priorities ← IO.mkRef (ModulePriorities.collecting [])
+    startBuild {bctx with modulePriorities? := some priorities} do
+      let job ← build
+      -- Keep the default priority available to ready jobs while computing the ranks.
+      priorities.set (← priorities.get).finish
+      return job
+  else
+    startBuild bctx build
   let result ← monitorBuild mctx job
   finalizeBuild cfg bctx mctx result
 
