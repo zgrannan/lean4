@@ -1,1 +1,1 @@
-TEST_LEAN_ARGS=( --tstack="$((32 * 1024))" )
+TEST_LEAN_ARGS=( --tstack=32768 )

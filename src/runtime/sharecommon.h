@@ -6,8 +6,7 @@ Author: Leonardo de Moura
 */
 #pragma once
 #include <vector>
-#include "runtime/object_ref.h"
-#include "util/alloc.h"
+#include "runtime/object.h"
 
 namespace lean {
 extern "C" LEAN_EXPORT uint8 lean_sharecommon_eq(b_obj_arg o1, b_obj_arg o2);
@@ -19,58 +18,50 @@ It optimizes the number of RC operations, the strategy for caching results,
 and uses C++ hashmap.
 */
 class LEAN_EXPORT sharecommon_quick_fn {
-public:
-    struct flat_ptr_map {
-        struct slot {
-            lean_object * key;
-            lean_object * val;
-        };
-        slot *   m_slots;
-        size_t   m_cap;
-        size_t   m_sz;
-        uint32_t * m_used;
-        size_t   m_used_cap;
-
-        flat_ptr_map();
-        ~flat_ptr_map();
-        lean_object * find(lean_object * k) const;
-        void insert(lean_object * k, lean_object * v);
-        void grow();
-    };
-
-    struct flat_obj_set {
-        struct slot {
-            lean_object * obj;
-            uint32_t      hash;
-        };
-        slot *   m_slots;
-        size_t   m_cap;
-        size_t   m_sz;
-        uint32_t * m_used;
-        size_t   m_used_cap;
-
-        flat_obj_set();
-        ~flat_obj_set();
-        lean_object * find_with_hash(lean_object * o, uint32_t h) const;
-        lean_object * find(lean_object * o) const;
-        void insert_with_hash(lean_object * o, uint32_t h);
-        void insert(lean_object * o);
-        void grow();
-    };
-
     /*
     We use `m_cache` to ensure we do **not** traverse a DAG as a tree.
     We use pointer equality for this collection.
     */
-    flat_ptr_map m_cache;
-    /* Set of maximally shared terms. AKA hash-consing table. */
-    flat_obj_set m_set;
-    /*
-    If `true`, `check_cache` will also check `m_set`.
-    This is useful when the input term may contain terms that have already
-    been hashconsed.
-    */
-    bool m_check_set;
+    class flat_ptr_map {
+        struct slot {
+            lean_object * key;
+            lean_object * val;
+        };
+        struct storage {
+            std::vector<slot> slots;
+            std::vector<size_t> used;
+        } m_storage;
+        static thread_local storage s_reusable;
+        static size_t locate(lean_object * key, std::vector<slot> const & slots);
+        void grow();
+    public:
+        flat_ptr_map();
+        flat_ptr_map(flat_ptr_map const &) = delete;
+        flat_ptr_map & operator=(flat_ptr_map const &) = delete;
+        ~flat_ptr_map();
+        lean_object * find(lean_object * key) const;
+        void insert(lean_object * key, lean_object * val);
+    } m_cache;
+    // The hash-consing table uses linear probing and never removes entries.
+    // A null pointer marks an empty slot. The mask is zero until the first insertion.
+    struct shared_entry {
+        lean_object * m_obj;
+        size_t m_hash;
+    };
+    std::vector<shared_entry> m_set;
+    size_t m_set_size = 0;
+    size_t m_set_mask = 0;
+    void grow_set();
+
+    // Both modes return the canonical object. `direct` stores the supplied object on a miss
+    // and leaves reference counting to the caller. `copy_small` returns an owned reference
+    // and consumes the stack key's child references, transferring them to a heap copy on
+    // a miss or releasing them on a hit.
+    enum class insert_mode { direct, copy_small };
+    template<insert_mode mode, unsigned num_objs = 0, unsigned scalar_sz = 0>
+    lean_object * insert(lean_object * a);
+    template<unsigned scalar_sz, typename... Fields>
+    lean_object * save_small(lean_object * a, Fields... fields);
 
     lean_object * check_cache(lean_object * a);
     lean_object * save(lean_object * a, lean_object * new_a);
@@ -79,23 +70,9 @@ public:
     lean_object * visit_ctor(lean_object * a);
     lean_object * visit(lean_object * a);
 public:
-    sharecommon_quick_fn(bool s = false):m_check_set(s) {}
-    void set_check_set(bool f) { m_check_set = f; }
     lean_object * operator()(lean_object * a) {
         return visit(a);
     }
-};
-
-/*
-Similar to `sharecommon_quick_fn`, but we save the entry points and result values to ensure
-they are not deleted.
-*/
-class LEAN_EXPORT sharecommon_persistent_fn : private sharecommon_quick_fn {
-    std::vector<object_ref> m_saved;
-public:
-    sharecommon_persistent_fn(bool s = false):sharecommon_quick_fn(s) {}
-    void set_check_set(bool f) { m_check_set = f; }
-    lean_object * operator()(lean_object * e);
 };
 
 };

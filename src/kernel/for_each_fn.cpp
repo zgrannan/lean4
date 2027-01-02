@@ -280,6 +280,12 @@ void for_each(expr const & e, std::function<bool(expr const &, unsigned)> && f) 
     return for_each_offset_fn<std::function<bool(expr const &, unsigned)> &>(f)(e);
 }
 
+static inline obj_res mk_find_result(b_obj_arg found) {
+    if (!found) return mk_option_none();
+    lean_inc_ref(found);
+    return mk_option_some(found);
+}
+
 extern "C" LEAN_EXPORT obj_res lean_find_expr(b_obj_arg p, b_obj_arg e_) {
     lean_object * found = nullptr;
     bool done = false;
@@ -287,7 +293,7 @@ extern "C" LEAN_EXPORT obj_res lean_find_expr(b_obj_arg p, b_obj_arg e_) {
     auto cb = [&](expr const & e) -> bool {
         if (done) return false;
         lean_inc(p);
-        lean_inc(e.raw());
+        lean_inc_ref(e.raw());
         if (lean_unbox(lean_apply_1(p, e.raw()))) {
             found = e.raw();
             done = true;
@@ -296,14 +302,7 @@ extern "C" LEAN_EXPORT obj_res lean_find_expr(b_obj_arg p, b_obj_arg e_) {
         return true;
     };
     for_each_fn<true, decltype(cb) &>(cb, done)(e);
-    if (found) {
-        lean_inc(found);
-        lean_object * r = lean_alloc_ctor(1, 1, 0);
-        lean_ctor_set(r, 0, found);
-        return r;
-    } else {
-        return lean_box(0);
-    }
+    return mk_find_result(found);
 }
 
 /*
@@ -323,7 +322,7 @@ extern "C" LEAN_EXPORT obj_res lean_find_ext_expr(b_obj_arg p, b_obj_arg e_) {
     auto cb = [&](expr const & e) -> bool {
         if (done) return false;
         lean_inc(p);
-        lean_inc(e.raw());
+        lean_inc_ref(e.raw());
         switch(lean_unbox(lean_apply_1(p, e.raw()))) {
         case 0: // found
             found = e.raw();
@@ -338,14 +337,7 @@ extern "C" LEAN_EXPORT obj_res lean_find_ext_expr(b_obj_arg p, b_obj_arg e_) {
         }
     };
     for_each_fn<false, decltype(cb) &>(cb, done)(e);
-    if (found) {
-        lean_inc(found);
-        lean_object * r = lean_alloc_ctor(1, 1, 0);
-        lean_ctor_set(r, 0, found);
-        return r;
-    } else {
-        return lean_box(0);
-    }
+    return mk_find_result(found);
 }
 
 static name const & get_sorry_ax_name() {

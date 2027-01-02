@@ -104,20 +104,63 @@ namespace Meta
 def throwFunctionExpected {α} (f : Expr) : MetaM α :=
   throwError "function expected{indentExpr f}"
 
-def inferAppType (f : Expr) (args : Array Expr) : MetaM Expr := do
-  let mut fType ← inferType f
-  let mut j := 0
-  for i in *...args.size do
-    match fType with
-    | Expr.forallE _ _ b _ => fType := b
-    | _ =>
-      match (← whnf <| fType.instantiateBetaRevRange j i args) with
-      | Expr.forallE _ _ b _ => j := i; fType := b
-      | _ => throwFunctionExpected <| mkAppRange f 0 (i+1) args
-  return fType.instantiateBetaRevRange j args.size args
-
 def throwIncorrectNumberOfLevels {α} (constName : Name) (us : List Level) : MetaM α :=
   throwError "incorrect number of universe levels {mkConst constName us}"
+
+/--
+Skips at most `n` leading binders of the type of the constant `c`. Returns the remaining body with
+the universe level parameters of `c` instantiated with `us`, and the number of binders skipped.
+- If the body does not contain universe level parameters, there is nothing to instantiate.
+- If `instantiateTypeLevelParams` has the type of `c` cached at `us`, we skip the binders again in
+  the cached type.
+- Otherwise, we instantiate only the body. We do not use `instantiateTypeLevelParams` here: it
+  would instantiate the binder domains too, and its cache holds a single list of universe
+  levels for each constant, which often contain universe metavariables.
+-/
+private def instantiateTypeBodyLevelParams (c : ConstantVal) (us : List Level) (n : Nat) : MetaM (Expr × Nat) := do
+  let (type, i) := skipForalls c.type 0
+  if !type.hasLevelParam then
+    return (type, i)
+  if let some (us', r) := (← getThe Core.State).cache.instLevelType.find? c.name then
+    if us == us' then
+      return (r.getForallBodyMaxDepth i, i)
+  return (type.instantiateLevelParams c.levelParams us, i)
+where
+  skipForalls (type : Expr) (i : Nat) : Expr × Nat :=
+    match type with
+    | .forallE _ _ b _ => if i < n then skipForalls b (i+1) else (type, i)
+    | _ => (type, i)
+
+def inferAppType (f : Expr) (args : Array Expr) : MetaM Expr := do
+  /-
+  `fType` is the type of `f` after skipping its first `start` binders. Its loose bound variables
+  refer to `args[*...start]`.
+  -/
+  let k (fType : Expr) (start : Nat) : MetaM Expr := do
+    let mut fType := fType
+    let mut j := 0
+    for i in start...args.size do
+      match fType with
+      | .forallE _ _ b _ => fType := b
+      | _ =>
+        match (← whnf <| fType.instantiateBetaRevRange j i args) with
+        | .forallE _ _ b _ => j := i; fType := b
+        | _ => throwFunctionExpected <| mkAppRange f 0 (i+1) args
+    return fType.instantiateBetaRevRange j args.size args
+  if let .const c us@(_ :: _) := f then
+    /-
+    The binder domains are not used here. Thus, we skip the binders in the uninstantiated type of
+    `c`, and instantiate the universe levels only in the body that remains.
+    The levels must be instantiated before the arguments: an argument may contain a universe
+    parameter with the same name as one of the parameters of `c`.
+    -/
+    let cinfo ← getConstVal c
+    unless cinfo.levelParams.length == us.length do
+      throwIncorrectNumberOfLevels c us
+    let (fType, i) ← instantiateTypeBodyLevelParams cinfo us args.size
+    k fType i
+  else
+    k (← inferType f) 0
 
 private def inferConstType (c : Name) (us : List Level) : MetaM Expr := do
   let cinfo ← getConstVal c
@@ -162,20 +205,17 @@ def inferProjType (structName : Name) (idx : Nat) (e : Expr): MetaM Expr := do
     unless structVal.hasProjections do
       failed ()
     let structTypeArgs := structType.getAppArgs
-    let mut ctorType ← inferAppType (mkConst ctorVal.name structLvls) structTypeArgs[*...<structVal.numParams]
-    for i in *...idx do
-      ctorType ← whnf ctorType
-      match ctorType with
-      | .forallE _ _ body _ =>
-        if body.hasLooseBVars then
-          ctorType := body.instantiate1 <| mkProj structName i e
-        else
-          ctorType := body
-      | _ => failed ()
-    ctorType ← whnf ctorType
-    match ctorType with
-    | .forallE _ d _ _ => return d.consumeTypeAnnotations
-    | _                => failed ()
+    let numParams := structVal.numParams
+    unless structTypeArgs.size >= numParams && ctorVal.levelParams.length == structLvls.length do
+      failed ()
+    -- The kernel requires a syntactic `forallE` for each constructor parameter and field.
+    let .forallE _ d _ _ := ctorVal.type.getForallBodyMaxDepth (numParams + idx) | failed ()
+    let d := d.instantiateLevelParams ctorVal.levelParams structLvls
+    if !d.hasLooseBVars then return d.consumeTypeAnnotations
+    let mut args := structTypeArgs.extract 0 numParams
+    for i in [:idx] do
+      args := args.push (mkProj structName i e)
+    return (d.instantiateBetaRevRange 0 args.size args).consumeTypeAnnotations
 
 def throwTypeExpected {α} (type : Expr) : MetaM α :=
   throwError "type expected{indentExpr type}"
@@ -697,8 +737,8 @@ to `.instances` transparency. This also keeps eta reduction from changing the ou
 `tryResolve` eta-reduces answers, so `fun i : α => inst i` becomes `inst`, whose inferred type can
 have another binder type.
 
-`defEq` is the definitional equality test to use, for example `Meta.isExprDefEqAux` inside
-`isDefEq`.
+`defEq` is the definitional equality test to use: `Meta.isExprDefEqAux` inside `isDefEq`,
+`isDefEq` elsewhere (see `isInstanceTypeDefEq`).
 -/
 @[specialize] def isInstanceTypeDefEqWith (defEq : Expr → Expr → MetaM Bool)
     (expectedType vType : Expr) : MetaM Bool := do
@@ -715,5 +755,9 @@ have another binder type.
     -- At least `.default`, as `inferType` would use, because the ambient transparency can be lower.
     let vBody ← withInferTypeConfig <| instantiateForall vType xs
     withExactInstancesConfig <| defEq body vBody
+
+/-- `isInstanceTypeDefEqWith` for callers outside of `isDefEq`. -/
+def isInstanceTypeDefEq (expectedType vType : Expr) : MetaM Bool :=
+  isInstanceTypeDefEqWith (fun a b => isDefEq a b) expectedType vType
 
 end Lean.Meta

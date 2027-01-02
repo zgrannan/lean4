@@ -1130,7 +1130,12 @@ struct elim_nested_inductive_fn {
                 // We thus disable the flag in the aux translation of the nested occurrence.
                 // Similarly, nesting under a non-impredicative type when constructing an impredicative one (resp. under a large-eliminating type when constructing a small-eliminating one),
                 // is okay, but requires the aux translation of the nested occurrence to also be marked as impredicative (resp. small-eliminating).
-                m_new_types.push_back(inductive_type(auxJ_name, auxJ_type, constructors(auxJ_constructors), m_new_types[0].is_impredicative(), J_info.is_k(), J_info.has_projections(), false, m_new_types[0].has_large_elim()));
+                // Lastly, because impredicative types cannot have projections, and nesting under a non-impredicative type may translate into an impredicative aux type, `hasProjections` is also turned off in the nested translation.
+                m_new_types.push_back(
+                    inductive_type(
+                        auxJ_name, auxJ_type, constructors(auxJ_constructors),
+                        m_new_types[0].is_impredicative() || J_info.is_impredicative(), J_info.is_k(),
+                        false, false, m_new_types[0].has_large_elim() && J_info.has_large_elim()));
             }
             lean_assert(result);
             return result;
@@ -1316,7 +1321,6 @@ environment environment::add_inductive(declaration const & d) const {
            otherwise escape type checking. We check them at the end, using `new_env`, to avoid
            type checking terms in an environment containing auxiliary declarations. */
         {
-            kernel_arena_scope arena;
             type_checker tc(new_env, res.m_params_lctx, diag.get(), inductive_decl(d).is_unsafe() ? definition_safety::unsafe : definition_safety::safe);
             res.m_aux2nested.for_each([&](name const &, expr const & nested) {
                     tc.check(nested, inductive_decl(d).get_lparams());
@@ -1348,7 +1352,6 @@ environment environment::add_inductive(declaration const & d) const {
            checks in the nested inductive handling.
         */
         {
-            kernel_arena_scope arena;
             type_checker tc(new_env, diag.get(), inductive_decl(d).is_unsafe() ? definition_safety::unsafe : definition_safety::safe);
             for (inductive_type const & ind_type : ind_d.get_types()) {
                 for (constructor const & cnstr : ind_type.get_cnstrs()) {

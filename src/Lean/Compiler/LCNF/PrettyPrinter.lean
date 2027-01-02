@@ -65,6 +65,8 @@ def ppLitValue (lit : LitValue) : M Format := do
   | .nat v | .uint8 v | .uint16 v | .uint32 v | .uint64 v | .usize v => return format v
   | .str v => return repr v
   | .byteArray v => return repr v
+  | .float v => return toString (Float.ofBits v)
+  | .float32 v => return toString (Float32.ofBits v)
 
 private def formatCtorInfo : CtorInfo → Format
   | { name := name, cidx := cidx, usize := usize, ssize := ssize, .. } => Id.run do
@@ -137,6 +139,9 @@ mutual
     | .fun decl k _ => return f!"fun " ++ (← ppFunDecl decl) ++ ";" ++ .line ++ (← ppCode k)
     | .jp decl k => return f!"jp " ++ (← ppFunDecl decl) ++ ";" ++ .line ++ (← ppCode k)
     | .cases c => return f!"cases {← ppFVar c.discr} : {← ppExpr c.resultType}{← prefixJoin .line c.alts ppAlt}"
+    | .letValues ps f args k _ =>
+      return f!"letValues{← ppParams ps} := {f}{← ppArgs args};" ++ .line ++ (← ppCode k)
+    | .returnValues args _ => return f!"returnValues{← ppArgs args}"
     | .return fvarId => return f!"return {← ppFVar fvarId}"
     | .jmp fvarId args => return f!"goto {← ppFVar fvarId}{← ppArgs args}"
     | .unreach type =>

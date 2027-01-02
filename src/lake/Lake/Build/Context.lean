@@ -9,6 +9,8 @@ prelude
 public import Lake.Config.Cache
 public import Lake.Config.Context
 public import Lake.Build.Job.Basic
+import Init.Data.Nat.Sqrt.Basic
+import Std.Data.HashMap.AdditionalOperations
 
 open System
 namespace Lake
@@ -88,11 +90,111 @@ public def JobQueue := IO.Ref (Array OpaqueJob)
 @[inline] public def mkJobQueue : BaseIO JobQueue :=
   IO.mkRef #[]
 
+public inductive WorkerPriority
+| normal
+| background
+deriving BEq
+
+public def WorkerPriority.underLoad (priority : WorkerPriority)
+    (hardwareThreads otherWorkers : Nat) : WorkerPriority :=
+  if hardwareThreads > 0 && 2 * otherWorkers ≥ hardwareThreads then priority else .normal
+
+public structure ModulePriority where
+  task : Task.Priority := Task.Priority.default
+  worker : WorkerPriority := .normal
+
+/-- Shared builds collect direct imports until the initial target fetch returns. -/
+public inductive ModulePriorities
+| collecting (edges : List (BuildKey × Array BuildKey))
+| ready (priorities : Std.HashMap BuildKey ModulePriority)
+
+public def ModulePriorities.record (self : ModulePriorities) (key : BuildKey)
+    (imports : Array BuildKey) : ModulePriorities :=
+  match self with
+  | .collecting edges => .collecting ((key, imports) :: edges)
+  | .ready _ => self
+
+/-- Keep workers within `budget` edges of the longest import path at normal priority. -/
+public def ModulePriorities.finish (self : ModulePriorities) (budget : Nat) : ModulePriorities := Id.run do
+  let .collecting edges := self | return self
+  let mut depths : Std.HashMap BuildKey Nat := {}
+  let mut longest := 0
+  -- Lake fetches imports first. Prepending each importer puts it before all its imports.
+  for (key, imports) in edges do
+    let depth := depths.getD key 0 + 1
+    for dep in imports do
+      depths := depths.insert dep (max depth (depths.getD dep 0))
+      longest := max longest depth
+  -- The reverse pass visits imports first. The two distances add up to the
+  -- length of the longest path through each module.
+  let mut heights : Std.HashMap BuildKey Nat := {}
+  for (key, imports) in edges.reverse do
+    let height := imports.foldl (init := 0) fun n dep => max n (heights.getD dep 0 + 1)
+    heights := heights.insert key height
+  -- Square roots give short chains finer priority differences. Dividing by
+  -- longest + 1 reserves the highest pool priority for module continuations.
+  let bands := Task.Priority.max - Task.Priority.default
+  return .ready <| heights.map fun key height =>
+    let depth := depths.getD key 0
+    let task := Task.Priority.default + Nat.sqrt (depth * bands * bands / (longest + 1))
+    let worker : WorkerPriority := if height + depth + budget < longest then .background else .normal
+    {task, worker}
+
+def ModulePriorities.get (self : ModulePriorities) (key : BuildKey) : ModulePriority :=
+  match self with
+  | .collecting _ => {}
+  | .ready priorities => priorities.getD key {}
+
+public def ModulePriorities.priority (self : ModulePriorities) (key : BuildKey) : Task.Priority :=
+  (self.get key).task
+
+public def ModulePriorities.workerPriority (self : ModulePriorities) (key : BuildKey) : WorkerPriority :=
+  (self.get key).worker
+
+/-- Start the selected module and publish its results before scheduling more setup work. -/
+@[inline] public def ModulePriorities.continuationPriority (shared : Bool)
+    (needsLeanIR := false) : Task.Priority :=
+  if shared && !needsLeanIR then Task.Priority.max else Task.Priority.default
+
+public structure SharedBuildSchedule where
+  private mk ::
+    private priorities : IO.Ref ModulePriorities
+    private hardwareThreads : Nat
+    private active : IO.Ref Nat
+
+public def SharedBuildSchedule.create (hardwareThreads : Nat) : BaseIO SharedBuildSchedule := do
+  return ⟨← IO.mkRef (ModulePriorities.collecting []), hardwareThreads, ← IO.mkRef 0⟩
+
+public def SharedBuildSchedule.record (self : SharedBuildSchedule) (key : BuildKey)
+    (imports : Array BuildKey) : BaseIO Unit :=
+  self.priorities.modify (·.record key imports)
+
+public def SharedBuildSchedule.finish (self : SharedBuildSchedule) : BaseIO Unit := do
+  -- Ready jobs can still use the default priority while we compute the ranks.
+  self.priorities.set ((← self.priorities.get).finish self.hardwareThreads)
+
+public def SharedBuildSchedule.priority (self : SharedBuildSchedule) (key : BuildKey) : BaseIO Task.Priority :=
+  (·.priority key) <$> self.priorities.get
+
+public def withModuleWorker (schedule? : Option SharedBuildSchedule) (key : BuildKey)
+    (leanArgs : Array String) (compile : Array String → LogIO α) : LogIO α := do
+  let some schedule := schedule? | return ← compile leanArgs
+  -- Count workers that start during discovery, even before any ranks are available.
+  let others ← schedule.active.modifyGet fun n => (n, n + 1)
+  try
+    let priority := (← schedule.priorities.get).workerPriority key
+    match priority.underLoad schedule.hardwareThreads others with
+    | .normal => compile leanArgs
+    | .background => compile (#["-j1"] ++ leanArgs)
+  finally
+    schedule.active.modify (· - 1)
+
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
   leanIncludeDirs : Array (Option (FilePath × BuildTrace))
   registeredJobs : JobQueue
+  sharedSchedule? : Option SharedBuildSchedule := none
   /--
   Input-to-output(s) map for hashes of the tracked package's artifacts.
   If `none`, tracking outputs is disabled for this build.

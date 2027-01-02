@@ -772,7 +772,11 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     mod.transImports.fetch else mod.precompileImports.fetch
   -- Both import info and precompiled imports depend on input and repeat its errors.
   -- Waiting on it first prints its errors once and skips the erroring dependents.
-  discard inputJob.await
+  let input ← inputJob.await
+  let schedule? := (← getBuildContext).sharedSchedule?
+  if let some schedule := schedule? then
+    let imports := input.imports.filterMap fun imp => imp.module?.map (·.key)
+    schedule.record mod.key imports
   let precompileImports ←
     try
       precompileImports.await
@@ -802,7 +806,10 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   impLibsJob.bindM (sync := true) fun impLibs => do
   externLibsJob.bindM (sync := true) fun externLibs => do
   dynlibsJob.bindM (sync := true) fun dynlibs => do
-  pluginsJob.mapM fun plugins => do
+  let prio ← match schedule? with
+    | some schedule => schedule.priority mod.key
+    | none => pure Task.Priority.default
+  pluginsJob.mapM (prio := prio) fun plugins => do
     let libTrace ← takeTrace
     let trace := BuildTrace.nil "deps"
     let depTrace := trace.mix extraDepJob.getTrace |>.mix info.trace
@@ -1277,8 +1284,10 @@ def Module.buildLean
   let setup ← mkModuleSetup mod presetup
   let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
-  compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
-    (← getLeanPath) (← getLean)
+  let leanPath ← getLeanPath
+  let lean ← getLean
+  withModuleWorker (← getBuildContext).sharedSchedule? mod.key args fun leanArgs =>
+    compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts leanArgs leanPath lean
   unless presetup.srcMTime == (← getMTime presetup.srcFile) do
     error s!"module source file:\
       \n   {presetup.srcFile}\
@@ -1311,7 +1320,8 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   -/
   withRegisterJob mod.name.toString do
   let presetupJob ← mod.presetup.fetch
-  presetupJob.mapM fun presetup => do
+  let prio := ModulePriorities.continuationPriority (← getBuildContext).sharedSchedule?.isSome
+  presetupJob.mapM (prio := prio) fun presetup => do
     setTrace presetup.trace
     let arts ← fetchCore presetup
     let arts ← adjustMTime arts mod.traceFile
@@ -1475,8 +1485,10 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
   let elabJob ← mod.elabArts.fetch
   -- Unlike elaboration, `leanir` needs the IR of all imports
   let impInfoJob ← mod.importInfo.fetch
+  let shared := (← getBuildContext).sharedSchedule?.isSome
   elabJob.bindM (sync := true) fun elabArts =>
-  impInfoJob.mapM fun impInfo => do
+  let prio := ModulePriorities.continuationPriority shared (needsLeanIR := elabArts.c?.isNone)
+  impInfoJob.mapM (prio := prio) fun impInfo => do
     -- Drop the log of `impInfoJob` because it repeats that of `elabArts`
     discard takeLog
     -- Already complete because `elabArts` waits on it, which also reports its log

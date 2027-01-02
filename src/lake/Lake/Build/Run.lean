@@ -8,9 +8,11 @@ module
 prelude
 public import Lake.Config.Workspace
 import Lake.Config.Monad
+import Lake.Build.Actions
 import Lake.Build.Job.Monad
 import Lake.Build.Index
 import Init.Omega
+import Init.System.Platform
 
 /-! # Build Runner
 
@@ -460,7 +462,14 @@ public def Workspace.runBuild
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let bctx ← mkBuildContext ws cfg jobs cancelTk?
-  let job ← startBuild bctx build
+  let job ← if ← useSharedBuild then
+    let schedule ← SharedBuildSchedule.create (Platform.Internal.getHardwareConcurrency ()).toNat
+    startBuild {bctx with sharedSchedule? := some schedule} do
+      let job ← build
+      schedule.finish
+      return job
+  else
+    startBuild bctx build
   let result ← monitorBuild mctx job
   finalizeBuild cfg bctx mctx result
 

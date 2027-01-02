@@ -629,9 +629,7 @@ instance : MonadMCtx (StateRefT MetavarContext (ST ω)) where
   modifyMCtx := modify
 
 def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
-  let instantiate {ω} (e : Expr) : (MonadCacheT ExprStructEq Expr <| StateRefT MetavarContext (ST ω)) Expr :=
-    instantiateExprMVars e
-  runST fun _ => instantiate e |>.run |>.run mctx
+  (instantiateExprMVars (m := StateM MetavarContext) e).run mctx
 
 /--
 Substitutes assigned metavariables in `e` with their assigned value according to the
@@ -994,7 +992,7 @@ instance : ToString Exception where
       "failed to revert "
       ++ toString (toRevert.map (fun x => "'" ++ toString (lctx.getFVar! x).userName ++ "'"))
       ++ ", '" ++ toString varName ++ "' depends on them, and it is an auxiliary declaration created by the elaborator"
-      ++ " (possible solution: use tactic 'clear' to remove '" ++ toString varName ++ "' from local context)"
+      ++ " (possible solution: use tactic `clear` to remove '" ++ toString varName ++ "' from local context)"
 
 /--
  `MkBinding` and `elimMVarDepsAux` are mutually recursive, but `cache` is only used at `elimMVarDepsAux`.

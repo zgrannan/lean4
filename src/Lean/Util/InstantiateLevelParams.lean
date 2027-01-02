@@ -40,8 +40,7 @@ private opaque instantiateLevelParamsImpl (e : @& Expr) (paramNames : @& List Na
 Instantiate universe level parameters names `paramNames` with `lvls` in `e`.
 If the two lists have different length, the smallest one is used.
 -/
-@[extern "lean_expr_instantiate_lparams"]
-def instantiateLevelParams (e : @& Expr) (paramNames : @& List Name) (lvls : @& List Level) : Expr :=
+def instantiateLevelParams (e : Expr) (paramNames : List Name) (lvls : List Level) : Expr :=
   if paramNames.isEmpty || lvls.isEmpty then e else
     instantiateLevelParamsImpl e paramNames lvls
 

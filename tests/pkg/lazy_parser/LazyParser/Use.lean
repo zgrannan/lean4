@@ -24,6 +24,20 @@ example : (1 +++ 2) = 3 := rfl
 example : [lazyCat| lc_one] = 1 := rfl
 example : use_atom la_three = 3 := rfl
 
+run_cmd do
+  let env ← getEnv
+  let choice ← ofExcept <| Parser.runParserCategory env `term "lazy_choice"
+  unless choice.getKind == `lazyHigh do throwError "unexpected parser priority"
+  let .error msg := Parser.runParserCategory env `lazyForward "lc_one"
+    | throwError "a global parser saw a category declared later"
+  unless msg.contains "failed to load parser `forwardDescr`: unknown parser category `lazyCat`" do
+    throwError "{msg}"
+
+-- Scoped entries are imported after all global categories are available.
+open N in
+run_cmd do
+  discard <| ofExcept <| Parser.runParserCategory (← getEnv) `lazyForward "lc_one"
+
 /-- error: Unknown identifier `zork_term` -/
 #guard_msgs in
 example := zork_term
